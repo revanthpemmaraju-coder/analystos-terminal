@@ -55,15 +55,11 @@ function SignupForm() {
         return;
       }
       if (session?.user) {
-        if (searchParams.get("upgrade") === "true") {
-          setUpgradeUser({ email: session.user.email });
-          setEmail(session.user.email || "");
-          setFullName(session.user.user_metadata?.full_name || "");
-          const requestedPlan = searchParams.get("plan");
-          setSelectedPlan(requestedPlan === "analyst" ? "analyst" : "pro");
-        } else {
-          router.replace("/dashboard");
-        }
+        // An already authenticated user must not be sent to a registration or
+        // checkout flow. Route them to the dashboard where they can recover an
+        // existing subscription through the verified recovery endpoint.
+        router.replace("/dashboard");
+        return;
       }
     }
     void checkSession().catch((error: unknown) => {

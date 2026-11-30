@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --experimental-strip-types --experimental-specifier-resolution=node --test tests/auth.test.mjs tests/razorpay-webhook.test.mjs"
+    "test": "node --experimental-strip-types --experimental-specifier-resolution=node --test tests/auth.test.mjs tests/razorpay-webhook.test.mjs tests/recovery-flow.test.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.106.2",

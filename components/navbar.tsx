@@ -4,7 +4,7 @@
 import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { supabase } from "@/lib/supabase";
+import { supabase, fetchWithAuth } from "@/lib/supabase";
 import { LogOut, Shield, User, Wallet } from "lucide-react";
 
 export default function Navbar() {
@@ -14,6 +14,8 @@ export default function Navbar() {
   const [profile, setProfile] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [logoutError, setLogoutError] = useState("");
+  const [recovering, setRecovering] = useState(false);
+  const [recoverError, setRecoverError] = useState("");
   const [lang, setLang] = useState<string>("en");
 
   useEffect(() => {
@@ -80,6 +82,53 @@ export default function Navbar() {
       window.removeEventListener("aos_plan_changed", handlePlanChanged);
     };
   }, []);
+
+  // Recover an existing Razorpay subscription for the already authenticated
+  // user. The browser supplies only its session; ownership, plan, amount, and
+  // the captured payment are all verified server-side by the recovery endpoint.
+  const recoverSubscription = async () => {
+    if (recovering) return;
+    setRecovering(true);
+    setRecoverError("");
+    try {
+      const response = await fetchWithAuth("/api/payments/subscriptions/reconcile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+      const data = (await response.json().catch(() => null)) as
+        | { activated?: boolean; results?: Array<{ outcome: string }>; error?: string }
+        | null;
+      if (response.status === 401) {
+        throw new Error(
+          "Your session has expired. Please sign in again to re-sync your subscription.",
+        );
+      }
+      if (!response.ok) {
+        throw new Error(data?.error || "Unable to recover subscription.");
+      }
+      const activated =
+        Boolean(data?.activated) ||
+        Boolean(
+          data?.results?.some(
+            (r) => r.outcome === "activated" || r.outcome === "already_paid",
+          ),
+        );
+      if (activated) {
+        window.dispatchEvent(new Event("aos_plan_changed"));
+        await router.refresh();
+      } else {
+        setRecoverError(
+          "No recoverable subscription was found on this account. Please contact support if you believe this is in error.",
+        );
+      }
+    } catch (cause) {
+      setRecoverError(
+        cause instanceof Error ? cause.message : "Unable to recover subscription.",
+      );
+    } finally {
+      setRecovering(false);
+    }
+  };
 
   const handleLogout = async () => {
     setLogoutError("");
@@ -188,12 +237,21 @@ export default function Navbar() {
             </div>
 
             {profile?.plan === "free" && (
-              <Link
-                href="/signup?upgrade=true"
-                className="bg-[#00f0ff] hover:bg-[#00f0ff]/80 text-[#05070a] font-bold px-3 py-1.5 rounded text-[10px] transition-colors"
-              >
-                UPGRADE
-              </Link>
+              <>
+                <button
+                  type="button"
+                  disabled={recovering}
+                  onClick={() => void recoverSubscription()}
+                  className="rounded border border-emerald-900 px-3 py-2 text-xs text-emerald-300 disabled:opacity-50"
+                >
+                  {recovering ? "Recovering..." : "RECOVER SUBSCRIPTION"}
+                </button>
+                {recoverError && (
+                  <span role="alert" className="text-[10px] text-[#ff3860]">
+                    {recoverError}
+                  </span>
+                )}
+              </>
             )}
 
             <button

@@ -8,7 +8,7 @@ import {
 } from "recharts";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { supabase } from "@/lib/supabase";
+import { supabase, fetchWithAuth } from "@/lib/supabase";
 import Navbar from "@/components/navbar";
 import TickerBar from "@/components/ticker-bar";
 import LiveStockChart from "@/components/live-stock-chart";
@@ -310,6 +310,8 @@ export default function DashboardPage() {
   const [user, setUser] = useState<any>(null);
   const [profile, setProfile] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [recovering, setRecovering] = useState(false);
+  const [recoverError, setRecoverError] = useState("");
   const [lang, setLang] = useState<LocaleCode>("en");
 
   useEffect(() => {
@@ -376,6 +378,53 @@ export default function DashboardPage() {
     }
     checkAuth();
   }, [router]);
+
+  // Recover an existing Razorpay subscription for the already authenticated
+  // user. The browser supplies only its session; ownership, plan, amount, and
+  // the captured payment are all verified server-side by the recovery endpoint.
+  const recoverSubscription = async () => {
+    if (recovering) return;
+    setRecovering(true);
+    setRecoverError("");
+    try {
+      const response = await fetchWithAuth("/api/payments/subscriptions/reconcile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+      const data = (await response.json().catch(() => null)) as
+        | { activated?: boolean; results?: Array<{ outcome: string }>; error?: string }
+        | null;
+      if (response.status === 401) {
+        throw new Error(
+          "Your session has expired. Please sign in again to re-sync your subscription.",
+        );
+      }
+      if (!response.ok) {
+        throw new Error(data?.error || "Unable to recover subscription.");
+      }
+      const activated =
+        Boolean(data?.activated) ||
+        Boolean(
+          data?.results?.some(
+            (r) => r.outcome === "activated" || r.outcome === "already_paid",
+          ),
+        );
+      if (activated) {
+        window.dispatchEvent(new Event("aos_plan_changed"));
+        await router.refresh();
+      } else {
+        setRecoverError(
+          "No recoverable subscription was found on this account. Please contact support if you believe this is in error.",
+        );
+      }
+    } catch (cause) {
+      setRecoverError(
+        cause instanceof Error ? cause.message : "Unable to recover subscription.",
+      );
+    } finally {
+      setRecovering(false);
+    }
+  };
 
   // Fetch saved memos / models
   const [savedMemos, setSavedMemos] = useState<any[]>([]);
@@ -1509,12 +1558,25 @@ IMPLIED FAIR VALUATION SPOT: ₹2,580.40
               <ShieldAlert className="w-6 h-6 text-[#a78bfa] animate-pulse" />
               <div>
                 <span className="text-white font-mono font-bold">[PLAN_STATUS: FREE_TIER]</span>
-                <p className="text-slate-400 font-sans text-xs mt-1">Your daily chat quota is limited, and professional DCF calculators are locked. Upgrade to PRO to unlock full Bloomberg capability.</p>
+                <p className="text-slate-400 font-sans text-xs mt-1">Your daily chat quota is limited, and professional DCF calculators are locked. Recover your existing subscription or upgrade to PRO to unlock full Bloomberg capability.</p>
               </div>
             </div>
-            <Link href="/signup?upgrade=true" className="bg-[#a78bfa] hover:bg-[#a78bfa]/80 text-[#020010] font-bold px-5 py-2 rounded-lg transition-colors text-[10px] uppercase font-mono tracking-wider">
-              ACTIVATE_PRO_KEY
-            </Link>
+            {recovering ? (
+              <span className="px-5 py-2 text-[10px] text-emerald-300">Recovering...</span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void recoverSubscription()}
+                className="bg-[#a78bfa] hover:bg-[#a78bfa]/80 text-[#020010] font-bold px-5 py-2 rounded-lg transition-colors text-[10px] uppercase font-mono tracking-wider"
+              >
+                RECOVER_SUBSCRIPTION
+              </button>
+            )}
+            {recoverError && (
+              <p role="alert" className="text-[10px] text-[#ff3860] mt-1">
+                {recoverError}
+              </p>
+            )}
           </div>
         )}
 
