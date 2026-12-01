@@ -13,6 +13,7 @@ import {
 } from "../lib/razorpay-payments.ts";
 import {
   getSubscriptionPlanId,
+  processCapturedSubscriptionPayment,
   processSubscriptionWebhook,
   SUBSCRIPTION_CYCLE_COUNT,
   SUBSCRIPTION_PRODUCTS,
@@ -154,6 +155,42 @@ function subscriptionWebhook(event, overrides = {}) {
     },
     ...overrides,
   };
+}
+
+function subscriptionPaymentCaptured(paymentOverrides = {}, overrides = {}) {
+  return {
+    id: "evt_paymentcapture123",
+    event: "payment.captured",
+    created_at: 1794700100,
+    payload: {
+      payment: {
+        entity: {
+          id: "pay_subscription123",
+          subscription_id: "sub_test123",
+          amount: 250000,
+          currency: "INR",
+          status: "captured",
+          captured: true,
+          ...paymentOverrides,
+        },
+      },
+    },
+    ...overrides,
+  };
+}
+
+async function withStarterPlanId(callback) {
+  const previousPlanId = process.env.RAZORPAY_STARTER_PLAN_ID;
+  process.env.RAZORPAY_STARTER_PLAN_ID = subscriptionRow.razorpay_plan_id;
+  try {
+    return await callback();
+  } finally {
+    if (previousPlanId === undefined) {
+      delete process.env.RAZORPAY_STARTER_PLAN_ID;
+    } else {
+      process.env.RAZORPAY_STARTER_PLAN_ID = previousPlanId;
+    }
+  }
 }
 
 test("webhook signature verifies the exact raw body and rejects invalid signatures", () => {
@@ -417,6 +454,7 @@ test("staging migrations bootstrap an empty canonical plan table in order", () =
     "20261103_staging_user_plans_baseline.sql",
     "20261104_razorpay_payment_idempotency.sql",
     "20261115_razorpay_recurring_subscriptions.sql",
+    "20261201_razorpay_subscription_event_idempotency.sql",
   ]);
 
   const baseline = readFileSync(
@@ -723,6 +761,147 @@ test("recurring capture rejects mismatched server-fetched payment details", asyn
   }
 });
 
+test("subscription-linked payment.captured is verified and recorded as a recurring charge", async () => {
+  let recordedEvent;
+  const result = await withStarterPlanId(() =>
+    processCapturedSubscriptionPayment(
+      subscriptionPaymentCaptured(),
+      {
+        getStoredSubscription: async () => subscriptionRow,
+        fetchProviderSubscription: async () => providerSubscription(),
+        fetchProviderPayment: async () => ({
+          id: "pay_subscription123",
+          subscription_id: "sub_test123",
+          amount: 250000,
+          currency: "INR",
+          status: "captured",
+          captured: true,
+        }),
+        recordEvent: async (event) => {
+          recordedEvent = event;
+          return "recorded";
+        },
+      },
+    ),
+  );
+
+  assert.equal(result, "recorded");
+  assert.equal(recordedEvent.eventId, "evt_paymentcapture123");
+  assert.equal(recordedEvent.eventType, "subscription.charged");
+  assert.equal(recordedEvent.subscriptionId, "sub_test123");
+  assert.equal(recordedEvent.planId, "plan_starter123");
+  assert.equal(recordedEvent.paymentId, "pay_subscription123");
+  assert.equal(recordedEvent.paymentAmount, 250000);
+  assert.equal(recordedEvent.currency, "INR");
+  assert.equal(
+    recordedEvent.currentEnd,
+    new Date(1797292000 * 1000).toISOString(),
+  );
+});
+
+test("subscription-linked payment.captured rejects mismatches and never records them", async () => {
+  const invalidCases = [
+    {
+      payload: subscriptionPaymentCaptured({ amount: 249999 }),
+      providerPayment: { amount: 250000, currency: "INR" },
+    },
+    {
+      payload: subscriptionPaymentCaptured({ currency: "USD" }),
+      providerPayment: { amount: 250000, currency: "INR" },
+    },
+    {
+      payload: subscriptionPaymentCaptured(),
+      providerPayment: { amount: 249999, currency: "INR" },
+    },
+    {
+      payload: subscriptionPaymentCaptured(),
+      providerPayment: { amount: 250000, currency: "USD" },
+    },
+    {
+      payload: subscriptionPaymentCaptured(),
+      providerPayment: { subscription_id: "sub_other123" },
+    },
+  ];
+
+  await withStarterPlanId(async () => {
+    for (const invalidCase of invalidCases) {
+      let recorded = false;
+      await assert.rejects(
+        processCapturedSubscriptionPayment(invalidCase.payload, {
+          getStoredSubscription: async () => subscriptionRow,
+          fetchProviderSubscription: async () => providerSubscription(),
+          fetchProviderPayment: async () => ({
+            id: "pay_subscription123",
+            subscription_id: "sub_test123",
+            amount: 250000,
+            currency: "INR",
+            status: "captured",
+            captured: true,
+            ...invalidCase.providerPayment,
+          }),
+          recordEvent: async () => {
+            recorded = true;
+            return "recorded";
+          },
+        }),
+        SubscriptionValidationError,
+      );
+      assert.equal(recorded, false);
+    }
+  });
+});
+
+test("subscription-linked payment.captured requires ownership metadata and a billing-period end", async () => {
+  await withStarterPlanId(async () => {
+    for (const providerState of [
+      providerSubscription({
+        notes: { userId: "00000000-0000-0000-0000-000000000000", product: "starter_node", entitlement: "pro" },
+      }),
+      providerSubscription({ current_end: 0 }),
+    ]) {
+      let recorded = false;
+      await assert.rejects(
+        processCapturedSubscriptionPayment(subscriptionPaymentCaptured(), {
+          getStoredSubscription: async () => subscriptionRow,
+          fetchProviderSubscription: async () => providerState,
+          fetchProviderPayment: async () => ({
+            id: "pay_subscription123",
+            subscription_id: "sub_test123",
+            amount: 250000,
+            currency: "INR",
+            status: "captured",
+            captured: true,
+          }),
+          recordEvent: async () => {
+            recorded = true;
+            return "recorded";
+          },
+        }),
+        SubscriptionValidationError,
+      );
+      assert.equal(recorded, false);
+    }
+  });
+});
+
+test("ordinary payment.captured keeps the existing one-time payment route", () => {
+  const route = readFileSync(
+    resolve(root, "app/api/payments/webhook/route.ts"),
+    "utf8",
+  );
+  assert.match(
+    route,
+    /eventType === "payment\.captured" && hasSubscriptionLinkedPayment\(parsedPayload\)/,
+  );
+  assert.match(route, /isSubscriptionEvent \|\| isSubscriptionCapture[\s\S]*?processSubscriptionWebhook[\s\S]*?processCapturedPayment/);
+  assert.match(
+    readFileSync(resolve(root, "lib/razorpay-subscriptions.ts"), "utf8"),
+    /payload\.event === "payment\.captured"\)[\s\S]*?processCapturedSubscriptionPayment/,
+  );
+  assert.match(route, /fetchProviderOrder: \(orderId\) => getRazorpayClient\(\)\.orders\.fetch\(orderId\)/);
+  assert.match(route, /record_razorpay_capture/);
+});
+
 test("failed renewals update status without advancing paid access", async () => {
   const event = subscriptionWebhook("subscription.pending");
   let recordedEvent;
@@ -886,13 +1065,52 @@ test("subscription webhook validates signatures and is idempotent per event", ()
   assert.equal(verifyRazorpaySignature(validBody, "deadbeef", "secret"), false);
   assert.equal(verifyRazorpaySignature(validBody, null, "secret"), false);
   const migration = readFileSync(
-    resolve(root, "supabase/migrations/20261115_razorpay_recurring_subscriptions.sql"),
+    resolve(root, "supabase/migrations/20261201_razorpay_subscription_event_idempotency.sql"),
     "utf8",
   );
-  assert.match(migration, /ON CONFLICT DO NOTHING/);
+  assert.match(migration, /ON CONFLICT \(event_id\) DO NOTHING/);
   assert.match(migration, /RETURN 'duplicate'/);
-  assert.match(migration, /subscription_id TEXT NOT NULL/);
-  assert.match(migration, /payment_id TEXT UNIQUE/);
+  assert.doesNotMatch(migration, /ON CONFLICT DO NOTHING/);
+});
+
+test("subscription RPC treats only compatible event and payment replays as duplicates", () => {
+  const migration = readFileSync(
+    resolve(root, "supabase/migrations/20261201_razorpay_subscription_event_idempotency.sql"),
+    "utf8",
+  );
+  assert.match(migration, /existing_event\.subscription_id IS DISTINCT FROM p_subscription_id/);
+  assert.match(migration, /existing_event\.event_type IS DISTINCT FROM p_event_type/);
+  assert.match(migration, /existing_event\.payment_id IS DISTINCT FROM p_payment_id/);
+  assert.match(migration, /Payment ID is already associated with a conflicting subscription event/);
+  assert.match(migration, /EXCEPTION WHEN unique_violation/);
+  assert.doesNotMatch(migration, /CREATE UNIQUE (?:INDEX|CONSTRAINT).*payment_id/i);
+});
+
+test("subscription RPC requires a billing-period end and preserves paid_through for NULL periods", () => {
+  const migration = readFileSync(
+    resolve(root, "supabase/migrations/20261201_razorpay_subscription_event_idempotency.sql"),
+    "utf8",
+  );
+  assert.match(migration, /OR p_current_end IS NULL/);
+  assert.match(
+    migration,
+    /WHEN p_payment_id IS NOT NULL AND p_current_end IS NOT NULL\s+THEN GREATEST\(/,
+  );
+  assert.match(migration, /ELSE rs\.paid_through\s+END/);
+  assert.match(migration, /SECURITY DEFINER\s+SET search_path = ''/);
+  assert.match(migration, /ALTER FUNCTION public\.record_razorpay_subscription_event[\s\S]*OWNER TO postgres/);
+  assert.match(migration, /REVOKE ALL ON FUNCTION public\.record_razorpay_subscription_event[\s\S]*FROM PUBLIC, anon, authenticated/);
+  assert.match(migration, /GRANT EXECUTE ON FUNCTION public\.record_razorpay_subscription_event[\s\S]*TO service_role/);
+  assert.match(migration, /Subscription event RPC execute permission must remain service_role-only/);
+});
+
+test("subscription verification rejects provider payment amount and currency mismatches", () => {
+  const route = readFileSync(
+    resolve(root, "app/api/payments/subscriptions/verify/route.ts"),
+    "utf8",
+  );
+  assert.match(route, /providerPayment\.amount !== product\.amount/);
+  assert.match(route, /providerPayment\.currency !== product\.currency/);
 });
 
 test("active subscription verification tolerates the provider's unset (0) ended_at", () => {
@@ -1097,6 +1315,12 @@ test("reconcile endpoint queries subscription invoices and verifies captured pay
   assert.match(route, /notes\.userId !== authUser\.id/);
   assert.match(route, /subscription\.plan_id !== stored\.razorpay_plan_id/);
   assert.match(route, /payment\.status === "captured"/);
+  assert.match(route, /plan\.period !== "monthly"/);
+  assert.match(route, /plan\.interval !== 1/);
+  assert.match(route, /plan\.item\.amount !== product\.amount/);
+  assert.match(route, /plan\.item\.currency !== product\.currency/);
+  assert.match(route, /payment\.amount === product\.amount/);
+  assert.match(route, /payment\.currency === product\.currency/);
 });
 
 test("subscription verification rejects wrong ownership, wrong plan id, and uncaptured payments", () => {

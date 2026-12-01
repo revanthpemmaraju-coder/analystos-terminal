@@ -50,6 +50,13 @@ export interface RazorpaySubscriptionEvent {
   currency: string;
 }
 
+export type SubscriptionWebhookDependencies = {
+  getStoredSubscription: (subscriptionId: string) => Promise<StoredRazorpaySubscription | null>;
+  fetchProviderSubscription: (subscriptionId: string) => Promise<unknown>;
+  fetchProviderPayment: (paymentId: string) => Promise<unknown>;
+  recordEvent: (event: RazorpaySubscriptionEvent) => Promise<"recorded" | "duplicate">;
+};
+
 const SUBSCRIPTION_EVENTS = new Set([
   "subscription.authenticated",
   "subscription.activated",
@@ -297,16 +304,153 @@ export function parseSubscriptionWebhook(
   };
 }
 
+function validateProviderCapturedPayment(
+  value: unknown,
+  paymentId: string,
+  subscriptionId: string,
+  amount: number,
+  currency: string,
+): void {
+  if (
+    !isRecord(value) ||
+    value.id !== paymentId ||
+    value.subscription_id !== subscriptionId ||
+    value.status !== "captured" ||
+    !(
+      value.captured === true ||
+      value.captured === 1 ||
+      value.captured === "1"
+    ) ||
+    value.amount !== amount ||
+    value.currency !== currency
+  ) {
+    throw new SubscriptionValidationError(
+      "Recurring payment could not be verified against its subscription.",
+    );
+  }
+}
+
+export async function processCapturedSubscriptionPayment(
+  payload: unknown,
+  dependencies: SubscriptionWebhookDependencies,
+): Promise<"ignored" | "recorded" | "duplicate"> {
+  if (!isRecord(payload)) {
+    throw new SubscriptionValidationError("Invalid payment webhook payload.");
+  }
+  if (payload.event !== "payment.captured") return "ignored";
+
+  const payloadData = isRecord(payload.payload) ? payload.payload : null;
+  const paymentData = payloadData && isRecord(payloadData.payment) ? payloadData.payment : null;
+  const payment = paymentData && isRecord(paymentData.entity) ? paymentData.entity : null;
+  if (!payment) {
+    throw new SubscriptionValidationError("Missing captured payment data.");
+  }
+  if (payment.subscription_id === null || payment.subscription_id === undefined) {
+    return "ignored";
+  }
+
+  const subscriptionId = payment.subscription_id;
+  const paymentId = payment.id;
+  if (
+    !isProviderId(payload.id, "evt") ||
+    !isProviderId(subscriptionId, "sub") ||
+    !isProviderId(paymentId, "pay") ||
+    payment.status !== "captured" ||
+    !(
+      payment.captured === true ||
+      payment.captured === 1 ||
+      payment.captured === "1"
+    )
+  ) {
+    throw new SubscriptionValidationError("Invalid subscription payment capture.");
+  }
+  if (
+    typeof payload.created_at !== "number" ||
+    !Number.isSafeInteger(payload.created_at)
+  ) {
+    throw new SubscriptionValidationError("Payment webhook timestamp is invalid.");
+  }
+  const eventDate = new Date(payload.created_at * 1000);
+  if (!Number.isFinite(eventDate.getTime())) {
+    throw new SubscriptionValidationError("Payment webhook timestamp is invalid.");
+  }
+
+  const storedSubscription = await dependencies.getStoredSubscription(subscriptionId);
+  if (!storedSubscription || !isSubscriptionProduct(storedSubscription.product)) {
+    throw new SubscriptionValidationError("Subscription was not registered for an AnalystOS account.");
+  }
+  const product = SUBSCRIPTION_PRODUCTS[storedSubscription.product];
+  const expectedPlanId = getSubscriptionPlanId(storedSubscription.product);
+  if (!expectedPlanId) {
+    throw new Error("Razorpay subscription plan is not configured.");
+  }
+  if (storedSubscription.razorpay_plan_id !== expectedPlanId) {
+    throw new SubscriptionValidationError("Subscription plan configuration does not match.");
+  }
+  if (
+    payment.amount !== product.amount ||
+    payment.currency !== product.currency
+  ) {
+    throw new SubscriptionValidationError(
+      "Captured subscription payment does not match its plan.",
+    );
+  }
+
+  const providerSubscription = await dependencies.fetchProviderSubscription(subscriptionId);
+  const providerState = validateProviderSubscription(
+    providerSubscription,
+    storedSubscription,
+    storedSubscription.user_id,
+  );
+  if (!providerState.currentEnd) {
+    throw new SubscriptionValidationError(
+      "A captured subscription payment requires a confirmed billing-period end.",
+    );
+  }
+  if (
+    !isRecord(providerSubscription) ||
+    typeof providerSubscription.paid_count !== "number" ||
+    !Number.isSafeInteger(providerSubscription.paid_count) ||
+    providerSubscription.paid_count < 0 ||
+    providerSubscription.paid_count > SUBSCRIPTION_CYCLE_COUNT
+  ) {
+    throw new SubscriptionValidationError("Subscription billing count is invalid.");
+  }
+
+  const providerPayment = await dependencies.fetchProviderPayment(paymentId);
+  validateProviderCapturedPayment(
+    providerPayment,
+    paymentId,
+    subscriptionId,
+    product.amount,
+    product.currency,
+  );
+
+  return dependencies.recordEvent({
+    eventId: payload.id,
+    eventType: "subscription.charged",
+    subscriptionId,
+    providerStatus: providerState.status,
+    planId: expectedPlanId,
+    paidCount: providerSubscription.paid_count,
+    currentStart: providerState.currentStart,
+    currentEnd: providerState.currentEnd,
+    endedAt: providerState.endedAt,
+    eventCreatedAt: eventDate.toISOString(),
+    paymentId,
+    paymentAmount: product.amount,
+    currency: product.currency,
+  });
+}
+
 export async function processSubscriptionWebhook(
   payload: unknown,
-  dependencies: {
-    getStoredSubscription: (subscriptionId: string) => Promise<StoredRazorpaySubscription | null>;
-    fetchProviderSubscription: (subscriptionId: string) => Promise<unknown>;
-    fetchProviderPayment: (paymentId: string) => Promise<unknown>;
-    recordEvent: (event: RazorpaySubscriptionEvent) => Promise<"recorded" | "duplicate">;
-  },
+  dependencies: SubscriptionWebhookDependencies,
 ): Promise<"ignored" | "recorded" | "duplicate"> {
   if (!isRecord(payload)) throw new SubscriptionValidationError("Invalid subscription webhook payload.");
+  if (payload.event === "payment.captured") {
+    return processCapturedSubscriptionPayment(payload, dependencies);
+  }
   if (typeof payload.event !== "string" || !SUBSCRIPTION_EVENTS.has(payload.event)) return "ignored";
   if (!isProviderId(payload.id, "evt")) {
     throw new SubscriptionValidationError("Missing subscription webhook event ID.");
@@ -327,24 +471,19 @@ export async function processSubscriptionWebhook(
   const event = parseSubscriptionWebhook(payload, storedSubscription, providerSubscription);
   if (!event) return "ignored";
   if (event.paymentId) {
-    const providerPayment = await dependencies.fetchProviderPayment(event.paymentId);
-    if (
-      !isRecord(providerPayment) ||
-      providerPayment.id !== event.paymentId ||
-      providerPayment.subscription_id !== event.subscriptionId ||
-      providerPayment.status !== "captured" ||
-      !(
-        providerPayment.captured === true ||
-        providerPayment.captured === 1 ||
-        providerPayment.captured === "1"
-      ) ||
-      providerPayment.amount !== event.paymentAmount ||
-      providerPayment.currency !== event.currency
-    ) {
+    if (event.paymentAmount === null) {
       throw new SubscriptionValidationError(
-        "Recurring payment could not be verified against its subscription.",
+        "Recurring payment amount is missing from the verified event.",
       );
     }
+    const providerPayment = await dependencies.fetchProviderPayment(event.paymentId);
+    validateProviderCapturedPayment(
+      providerPayment,
+      event.paymentId,
+      event.subscriptionId,
+      event.paymentAmount,
+      event.currency,
+    );
   }
   return dependencies.recordEvent(event);
 }

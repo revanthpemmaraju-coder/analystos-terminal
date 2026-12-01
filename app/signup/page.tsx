@@ -11,6 +11,7 @@ import { getAuthErrorMessage, validateSignupInput } from "@/lib/auth-errors";
 import { Shield, Mail, Lock, User, RefreshCw, Sparkles, CheckCircle } from "lucide-react";
 import TickerBar from "@/components/ticker-bar";
 import SubscriptionManagement from "@/components/subscription-management";
+import RecoverSubscriptionButton from "@/components/recover-subscription-button";
 
 function SignupForm() {
   const router = useRouter();
@@ -317,6 +318,33 @@ function SignupForm() {
           {successMsg && (
             <div className="bg-[#00e676]/10 border border-[#00e676]/20 text-[#00e676] px-4 py-2.5 rounded text-xs text-center">
               {successMsg}
+            </div>
+          )}
+
+          {upgradeUser && (
+            <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <div className="text-left">
+                <p className="text-xs font-bold text-emerald-300 uppercase">Already paid on Razorpay?</p>
+                <p className="text-[11px] text-slate-400 font-sans mt-0.5">
+                  Re-sync your existing subscription without creating a new checkout.
+                </p>
+              </div>
+              <RecoverSubscriptionButton onRecovered={() => router.replace("/dashboard")} />
+            </div>
+          )}
+
+          {!upgradeUser && searchParams.get("upgrade") === "true" && (
+            <div className="rounded-lg border border-[#00f0ff]/25 bg-[#00f0ff]/5 p-4 text-center space-y-2">
+              <p className="text-xs font-bold text-white uppercase">Already have an AnalystOS account?</p>
+              <p className="text-[11px] text-slate-400 font-sans">
+                Sign in to your existing account to recover or manage your subscription on the dashboard.
+              </p>
+              <Link
+                href="/login"
+                className="inline-block rounded bg-[#00f0ff] px-4 py-2 text-[10px] font-bold uppercase text-[#05070a] hover:bg-[#00f0ff]/85"
+              >
+                Sign in to recover subscription →
+              </Link>
             </div>
           )}
 

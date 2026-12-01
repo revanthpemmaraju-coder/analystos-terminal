@@ -98,7 +98,9 @@ export async function POST(req: NextRequest) {
       providerPayment.id !== paymentId ||
       providerPayment.subscription_id !== subscriptionId ||
       (providerPayment.status !== "authorized" &&
-        providerPayment.status !== "captured")
+        providerPayment.status !== "captured") ||
+      providerPayment.amount !== product.amount ||
+      providerPayment.currency !== product.currency
     ) {
       throw new SubscriptionValidationError(
         "Checkout payment does not match the registered subscription.",
