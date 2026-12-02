@@ -11,8 +11,7 @@ import {
   Trash2, Plus, Minus, BarChart3, TrendingUp, HelpCircle
 } from "lucide-react";
 import { 
-  ResponsiveContainer, PieChart, Pie, Cell, 
-  LineChart, Line, XAxis, YAxis, Tooltip, Legend 
+  ResponsiveContainer, PieChart, Pie, Cell, Tooltip
 } from "recharts";
 
 interface Holding {
@@ -30,14 +29,10 @@ export default function PortfolioPage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
-  // Paper portfolio states
-  const [portfolioName, setPortfolioName] = useState("Analyst Core Fund");
-  const [cashBalance, setCashBalance] = useState(150000); // ₹ Lakhs baseline cash
-  const [holdings, setHoldings] = useState<Holding[]>([
-    { ticker: "RELIANCE", name: "Reliance Industries", shares: 120, avgPrice: 2380.00, currentPrice: 2450.40 },
-    { ticker: "TCS", name: "Tata Consultancy Services", shares: 45, avgPrice: 3620.00, currentPrice: 3820.15 },
-    { ticker: "HDFCBANK", name: "HDFC Bank Ltd.", shares: 180, avgPrice: 1540.00, currentPrice: 1510.60 }
-  ]);
+  // New accounts start with virtual paper-trading cash, never fabricated positions.
+  const [portfolioName, setPortfolioName] = useState("My Paper Portfolio");
+  const [cashBalance, setCashBalance] = useState(100000);
+  const [holdings, setHoldings] = useState<Holding[]>([]);
 
   // Real-time quotes for all holdings (SSE)
   const tickerKey = React.useMemo(
@@ -124,9 +119,7 @@ export default function PortfolioPage() {
         if (port.cash_balance != null) {
           setCashBalance(Number(port.cash_balance));
         }
-        if (port.holdings && port.holdings.length > 0) {
-          setHoldings(port.holdings);
-        }
+        setHoldings(Array.isArray(port.holdings) ? port.holdings : []);
       }
       setLoading(false);
     }
@@ -231,15 +224,6 @@ export default function PortfolioPage() {
     name: h.ticker,
     value: Number((h.shares * h.currentPrice).toFixed(2))
   }));
-
-  // Benchmark returns comparative data (Yearly projections)
-  const chartData = [
-    { name: "JAN", Fund: 100, Nifty50: 100 },
-    { name: "FEB", Fund: 108, Nifty50: 102 },
-    { name: "MAR", Fund: 112, Nifty50: 104 },
-    { name: "APR", Fund: 110, Nifty50: 107 },
-    { name: "MAY", Fund: 124, Nifty50: 109 }
-  ];
 
   if (loading) {
     return (
@@ -365,6 +349,13 @@ export default function PortfolioPage() {
                         </tr>
                       );
                     })}
+                    {holdings.length === 0 && (
+                      <tr>
+                        <td colSpan={7} className="py-8 text-center text-slate-500">
+                          NO_POSITIONS_YET — execute a simulated buy order to add your first holding.
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -467,24 +458,15 @@ export default function PortfolioPage() {
               </div>
             </div>
 
-            {/* Performance line chart vs NIFTY 50 */}
+            {/* Performance history is intentionally withheld until real snapshots exist. */}
             <div className="terminal-card rounded-lg p-6">
-              <span className="text-[10px] text-slate-500 font-bold uppercase border-b border-slate-900 pb-2 mb-4 block">PORTFOLIO_RETURNS_VS_BENCHMARK</span>
-              
-              <div className="w-full h-48">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={chartData}>
-                    <XAxis dataKey="name" stroke="#475569" fontSize={9} tickLine={false} />
-                    <YAxis stroke="#475569" fontSize={9} tickLine={false} domain={["auto", "auto"]} />
-                    <Tooltip
-                      contentStyle={{ background: "#0b0f19", border: "1px solid rgba(0,240,255,0.15)", borderRadius: "4px" }}
-                      itemStyle={{ fontSize: "11px", fontFamily: "monospace" }}
-                    />
-                    <Legend wrapperStyle={{ fontSize: "10px", marginTop: "10px" }} />
-                    <Line type="monotone" dataKey="Fund" name="Core Fund" stroke="#00f0ff" strokeWidth={2} dot={{ r: 3 }} />
-                    <Line type="monotone" dataKey="Nifty50" name="Nifty 50" stroke="#00e676" strokeWidth={2} strokeDasharray="3 3" dot={false} />
-                  </LineChart>
-                </ResponsiveContainer>
+              <span className="text-[10px] text-slate-500 font-bold uppercase border-b border-slate-900 pb-2 mb-4 block">PORTFOLIO_PERFORMANCE_HISTORY</span>
+              <div className="h-48 flex flex-col items-center justify-center gap-2 text-center">
+                <BarChart3 className="w-6 h-6 text-slate-600" />
+                <span className="text-xs text-slate-400">PERFORMANCE_HISTORY_NOT_AVAILABLE</span>
+                <span className="max-w-xs text-[10px] leading-relaxed text-slate-600">
+                  A return chart will appear when dated portfolio snapshots and verified benchmark history are connected. Current holdings and P&amp;L above use your saved positions and available quotes.
+                </span>
               </div>
             </div>
 
