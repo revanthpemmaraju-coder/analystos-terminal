@@ -1,17 +1,18 @@
 import { createHash } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { createClient, type SupabaseClient } from "@supabase/supabase-js";
+import { createClient } from "@supabase/supabase-js";
 import Razorpay from "razorpay";
 import { getAuthenticatedUser } from "@/lib/auth";
 import { errorResponse } from "@/lib/api-utils";
 import { createRateLimiter } from "@/lib/rate-limit";
 import { getRazorpayClient } from "@/lib/razorpay";
 import {
+  getSubscriptionPlanId,
   isSubscriptionProduct,
   SUBSCRIPTION_PRODUCTS,
   SubscriptionValidationError,
   type StoredRazorpaySubscription,
-  type SubscriptionProduct,
+  verifyCandidateSubscriptionRecovery,
 } from "@/lib/razorpay-subscriptions";
 
 export const dynamic = "force-dynamic";
@@ -44,15 +45,16 @@ function unixSecondsToIso(value: unknown): string | null {
 async function findCapturedSubscriptionPayment(
   razorpay: Razorpay,
   subscriptionId: string,
-  expectedAmount: number
+  expectedAmount: number,
+  expectedCurrency: string,
 ): Promise<{ id: string } | null> {
   const isMatchingCapturedPayment = (payment: unknown): payment is { id: string } =>
     isRecord(payment) &&
     payment.subscription_id === subscriptionId &&
     payment.status === "captured" &&
-    (payment.captured === true || payment.captured === 1 || payment.captured === "1") &&
+    payment.captured === true &&
     payment.amount === expectedAmount &&
-    payment.currency === "INR" &&
+    payment.currency === expectedCurrency &&
     typeof payment.id === "string" &&
     /^pay_[A-Za-z0-9]+$/.test(payment.id);
 
@@ -81,126 +83,6 @@ async function findCapturedSubscriptionPayment(
   )({ count: 100 }));
   const items = Array.isArray(paymentList?.items) ? paymentList.items : [];
   return items.find(isMatchingCapturedPayment) ?? null;
-}
-
-// Direct, server-side recovery for a Razorpay subscription that was never
-// registered (or whose registration row is missing) for the authenticated user.
-// The subscriptionId is only a recovery reference supplied by the browser;
-// ownership, plan, amount, status, and the captured payment are all verified
-// server-side against Razorpay before any database write.
-async function recoverSuppliedSubscription(
-  razorpay: Razorpay,
-  admin: SupabaseClient,
-  userId: string,
-  subscriptionId: string
-): Promise<ReconcileResult> {
-  const providerSubscription = await razorpay.subscriptions.fetch(subscriptionId);
-  if (!isRecord(providerSubscription) || providerSubscription.id !== subscriptionId) {
-    throw new SubscriptionValidationError("Subscription was not found at the provider.");
-  }
-
-  // Determine the AnalystOS product from the provider plan's amount. The
-  // plan_id is stored as a reference only; the amount is the authoritative
-  // product signal and does not depend on plan-id env vars being present.
-  const plan = isRecord(providerSubscription.plan) ? providerSubscription.plan : {};
-  const planAmount = typeof plan.amount === "number" ? plan.amount : 0;
-  const productEntry = Object.entries(SUBSCRIPTION_PRODUCTS).find(
-    ([, config]) => config.amount === planAmount
-  );
-  if (!productEntry) {
-    throw new SubscriptionValidationError("Subscription plan does not match a known AnalystOS product.");
-  }
-  const [product] = productEntry as [SubscriptionProduct, (typeof SUBSCRIPTION_PRODUCTS)[SubscriptionProduct]];
-  const productConfig = SUBSCRIPTION_PRODUCTS[product];
-
-  if (!isProviderId(providerSubscription.plan_id, "plan")) {
-    throw new SubscriptionValidationError("Subscription plan identifier is invalid.");
-  }
-
-  // Ownership is established through the subscription notes, which are set
-  // server-side at subscription creation time and cannot be forged by the
-  // browser. The subscription ID alone is never treated as proof of ownership.
-  const notes = isRecord(providerSubscription.notes) ? providerSubscription.notes : {};
-  if (notes.userId !== userId) {
-    throw new SubscriptionValidationError("Subscription does not belong to this account.");
-  }
-
-  const providerStatus = String(providerSubscription.status);
-  if (!OPEN_STATUSES.includes(providerStatus)) {
-    throw new SubscriptionValidationError("Subscription is not in a recoverable state.");
-  }
-
-  // Register the subscription in our database if it is missing. The RPC is
-  // idempotent: it rejects duplicate registrations for the same user and is
-  // guarded by the unique razorpay_subscription_id constraint.
-  const { error: registerError } = await admin.rpc("register_razorpay_subscription", {
-    p_subscription_id: subscriptionId,
-    p_plan_id: providerSubscription.plan_id,
-    p_user_id: userId,
-    p_product: product,
-    p_entitlement: productConfig.entitlement,
-    p_amount: productConfig.amount,
-    p_currency: productConfig.currency,
-    p_status: "created",
-    p_total_count: 100,
-  });
-  if (registerError) {
-    const message = String(registerError.message || "");
-    // "already has a subscription" means the row already exists for this user;
-    // proceed to activation. A unique-violation on razorpay_subscription_id
-    // means it exists under another user — ownership was already checked above
-    // via notes.userId, so this is unexpected but treated as non-fatal.
-    if (
-      !message.includes("already has a subscription") &&
-      !message.includes("already exists") &&
-      !message.includes("duplicate")
-    ) {
-      return { subscriptionId, outcome: "error", reason: "register_failed" };
-    }
-  }
-
-  // Verify a captured payment and billing period through invoice-based lookup.
-  const captured = await findCapturedSubscriptionPayment(razorpay, subscriptionId, productConfig.amount);
-  const currentStart = unixSecondsToIso(providerSubscription.current_start);
-  const currentEnd = unixSecondsToIso(providerSubscription.current_end);
-  if (!captured || !currentStart || !currentEnd) {
-    return {
-      subscriptionId,
-      outcome: "no_capture",
-      reason: captured ? "missing_billing_period" : "no_captured_payment",
-    };
-  }
-
-  const paidCount =
-    typeof providerSubscription.paid_count === "number" &&
-    Number.isSafeInteger(providerSubscription.paid_count) &&
-    providerSubscription.paid_count >= 0 &&
-    providerSubscription.paid_count <= 100
-      ? providerSubscription.paid_count
-      : 0;
-
-  const eventId = `evt_${createHash("sha256").update(`recover:${subscriptionId}:${captured.id}`).digest("hex")}`;
-
-  const { error: rpcError } = await admin.rpc("record_razorpay_subscription_event", {
-    p_event_id: eventId,
-    p_event_type: "subscription.charged",
-    p_subscription_id: subscriptionId,
-    p_provider_status: providerStatus,
-    p_plan_id: providerSubscription.plan_id,
-    p_paid_count: paidCount,
-    p_current_start: currentStart,
-    p_current_end: currentEnd,
-    p_ended_at: unixSecondsToIso(providerSubscription.ended_at),
-    p_event_created_at: new Date().toISOString(),
-    p_payment_id: captured.id,
-    p_payment_amount: productConfig.amount,
-    p_currency: productConfig.currency,
-  });
-  if (rpcError) {
-    return { subscriptionId, outcome: "error", reason: "rpc_failed" };
-  }
-
-  return { subscriptionId, outcome: "activated", paidThrough: currentEnd };
 }
 
 type ReconcileResult = {
@@ -237,20 +119,150 @@ export async function POST(req: NextRequest) {
     auth: { autoRefreshToken: false, persistSession: false },
   });
 
-  let requestBody: Record<string, unknown>;
+  let requestBody: Record<string, unknown> = {};
   try {
-    requestBody = (await req.json()) as Record<string, unknown>;
-    if (!requestBody || typeof requestBody !== "object") {
-      throw new Error("Invalid body");
+    const body = await req.text();
+    if (body.trim()) {
+      const parsed: unknown = JSON.parse(body);
+      if (!isRecord(parsed)) throw new Error("Invalid body");
+      requestBody = parsed;
     }
   } catch {
     return errorResponse("Invalid subscription reconciliation request.", 400);
   }
-  const suppliedSubscriptionId =
-    typeof requestBody.subscriptionId === "string" &&
-    /^sub_[A-Za-z0-9]+$/.test(requestBody.subscriptionId)
-      ? requestBody.subscriptionId
-      : null;
+  const rawCandidatePaymentId = requestBody.candidatePaymentId;
+  let candidatePaymentId: string | null = null;
+  if (rawCandidatePaymentId !== undefined && rawCandidatePaymentId !== null) {
+    if (typeof rawCandidatePaymentId !== "string") {
+      return errorResponse("Invalid subscription reconciliation request.", 400);
+    }
+    const trimmedPaymentId = rawCandidatePaymentId.trim();
+    if (trimmedPaymentId) {
+      if (!isProviderId(trimmedPaymentId, "pay")) {
+        return errorResponse("Invalid subscription reconciliation request.", 400);
+      }
+      candidatePaymentId = trimmedPaymentId;
+    }
+  }
+
+  const razorpay = getRazorpayClient();
+  if (candidatePaymentId) {
+    try {
+      const verified = await verifyCandidateSubscriptionRecovery(
+        candidatePaymentId,
+        authUser.id,
+        {
+          fetchProviderPayment: (paymentId) => razorpay.payments.fetch(paymentId),
+          fetchProviderSubscription: (subscriptionId) =>
+            razorpay.subscriptions.fetch(subscriptionId),
+          fetchProviderPlan: (planId) => razorpay.plans.fetch(planId),
+          getStoredSubscription: async (subscriptionId) => {
+            const { data, error } = await admin
+              .from("razorpay_subscriptions")
+              .select(
+                "razorpay_subscription_id,razorpay_plan_id,user_id,product,entitlement,amount,currency,status,paid_through",
+              )
+              .eq("razorpay_subscription_id", subscriptionId)
+              .maybeSingle();
+            if (error) throw error;
+            return data as StoredRazorpaySubscription | null;
+          },
+          getConfiguredPlanId: (product) => getSubscriptionPlanId(product),
+        },
+      );
+
+      if (
+        verified.storedSubscription?.paid_through &&
+        Date.parse(verified.storedSubscription.paid_through) > Date.now()
+      ) {
+        return NextResponse.json({
+          activated: false,
+          results: [{
+            subscriptionId: verified.subscriptionId,
+            outcome: "already_paid",
+            paidThrough: verified.storedSubscription.paid_through,
+          }],
+        });
+      }
+
+      const product = SUBSCRIPTION_PRODUCTS[verified.product];
+      if (!verified.storedSubscription) {
+        const { error: registerError } = await admin.rpc("register_razorpay_subscription", {
+          p_subscription_id: verified.subscriptionId,
+          p_plan_id: verified.planId,
+          p_user_id: authUser.id,
+          p_product: verified.product,
+          p_entitlement: product.entitlement,
+          p_amount: product.amount,
+          p_currency: product.currency,
+          p_status: "created",
+          p_total_count: 100,
+        });
+        if (registerError) {
+          console.error(
+            "[SUBSCRIPTION_CANDIDATE_REGISTER_FAILED]",
+            JSON.stringify({ reason: "register_failed" }),
+          );
+          return errorResponse("Unable to register the verified subscription.", 503);
+        }
+      }
+
+      const eventId = `evt_${createHash("sha256")
+        .update(`reconcile:${verified.subscriptionId}:${verified.paymentId}`)
+        .digest("hex")}`;
+      const { error: rpcError } = await admin.rpc("record_razorpay_subscription_event", {
+        p_event_id: eventId,
+        p_event_type: "subscription.charged",
+        p_subscription_id: verified.subscriptionId,
+        p_provider_status: verified.providerStatus,
+        p_plan_id: verified.planId,
+        p_paid_count: verified.paidCount,
+        p_current_start: verified.currentStart,
+        p_current_end: verified.currentEnd,
+        p_ended_at: verified.endedAt,
+        p_event_created_at: new Date().toISOString(),
+        p_payment_id: verified.paymentId,
+        p_payment_amount: product.amount,
+        p_currency: product.currency,
+      });
+      if (rpcError) {
+        console.error(
+          "[SUBSCRIPTION_CANDIDATE_RPC_FAILED]",
+          JSON.stringify({ subscriptionId: verified.subscriptionId, reason: "rpc_failed" }),
+        );
+        return errorResponse("Unable to activate the verified subscription.", 503);
+      }
+
+      const { data: refreshed, error: refreshError } = await admin
+        .from("razorpay_subscriptions")
+        .select("paid_through")
+        .eq("razorpay_subscription_id", verified.subscriptionId)
+        .eq("user_id", authUser.id)
+        .maybeSingle();
+      if (refreshError) throw refreshError;
+
+      return NextResponse.json({
+        activated: true,
+        results: [{
+          subscriptionId: verified.subscriptionId,
+          outcome: "activated",
+          paidThrough: refreshed?.paid_through ?? verified.currentEnd,
+        }],
+      });
+    } catch (error) {
+      const validationError = error instanceof SubscriptionValidationError;
+      console.error(
+        "[SUBSCRIPTION_CANDIDATE_RECOVERY_FAILED]",
+        JSON.stringify({
+          reason: validationError ? error.message : "provider_or_database_error",
+        }),
+      );
+      return errorResponse(
+        validationError ? error.message : "Unable to verify the candidate payment.",
+        validationError ? 400 : 503,
+      );
+    }
+  }
 
   const { data: rows, error: rowsError } = await admin
     .from("razorpay_subscriptions")
@@ -266,7 +278,6 @@ export async function POST(req: NextRequest) {
   }
 
   const results: ReconcileResult[] = [];
-  const razorpay = getRazorpayClient();
 
   for (const raw of rows ?? []) {
     const stored = raw as StoredRazorpaySubscription;
@@ -281,6 +292,17 @@ export async function POST(req: NextRequest) {
         continue;
       }
       const product = SUBSCRIPTION_PRODUCTS[stored.product];
+      const configuredPlanId = getSubscriptionPlanId(stored.product);
+      if (
+        !configuredPlanId ||
+        stored.razorpay_plan_id !== configuredPlanId ||
+        stored.entitlement !== product.entitlement ||
+        stored.amount !== product.amount ||
+        stored.currency !== product.currency
+      ) {
+        results.push({ subscriptionId, outcome: "mismatch", reason: "plan_config_mismatch" });
+        continue;
+      }
 
       const subscription = await razorpay.subscriptions.fetch(subscriptionId);
       const notes = isRecord(subscription.notes) ? subscription.notes : {};
@@ -311,6 +333,15 @@ export async function POST(req: NextRequest) {
       const currentEnd = unixSecondsToIso(subscription.current_end);
       const endedAt = unixSecondsToIso(subscription.ended_at);
       const providerStatus = String(subscription.status);
+      if (
+        providerStatus !== "active" ||
+        !currentStart ||
+        !currentEnd ||
+        Date.parse(currentEnd) <= Date.parse(currentStart)
+      ) {
+        results.push({ subscriptionId, outcome: "mismatch", reason: "invalid_billing_period" });
+        continue;
+      }
 
       // Razorpay's payments.all() ignores subscription_id in the Node SDK and only
       // returns recent account-wide payments. Query subscription invoices first
@@ -320,7 +351,7 @@ export async function POST(req: NextRequest) {
         isRecord(payment) &&
         payment.subscription_id === subscriptionId &&
         payment.status === "captured" &&
-        (payment.captured === true || payment.captured === 1 || payment.captured === "1") &&
+        payment.captured === true &&
         payment.amount === product.amount &&
         payment.currency === product.currency &&
         typeof payment.id === "string" &&
@@ -420,32 +451,6 @@ export async function POST(req: NextRequest) {
         JSON.stringify({ subscriptionId, reason }),
       );
       results.push({ subscriptionId, outcome: "error", reason });
-    }
-  }
-
-  // If no database rows were found for this user and the caller supplied a
-  // subscription ID, attempt direct Razorpay recovery. This handles the case
-  // where the subscription was never registered (or its row is missing) but
-  // a valid captured payment exists at the provider. The subscription ID is
-  // only a recovery reference; ownership, plan, amount, status, and payment
-  // are all verified server-side against Razorpay before any database write.
-  if (results.length === 0 && suppliedSubscriptionId) {
-    try {
-      const result = await recoverSuppliedSubscription(
-        razorpay,
-        admin,
-        authUser.id,
-        suppliedSubscriptionId
-      );
-      results.push(result);
-    } catch (error) {
-      const reason =
-        error instanceof SubscriptionValidationError ? error.message : "provider_error";
-      console.error(
-        "[SUBSCRIPTION_RECOVER_DIRECT_ERROR]",
-        JSON.stringify({ subscriptionId: suppliedSubscriptionId, reason }),
-      );
-      results.push({ subscriptionId: suppliedSubscriptionId, outcome: "error", reason });
     }
   }
 

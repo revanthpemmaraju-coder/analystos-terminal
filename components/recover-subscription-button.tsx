@@ -24,6 +24,7 @@ export default function RecoverSubscriptionButton({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [candidatePaymentId, setCandidatePaymentId] = useState("");
 
   const handleRecover = async () => {
     if (busy) return;
@@ -31,9 +32,14 @@ export default function RecoverSubscriptionButton({
     setError("");
     setMessage("");
     try {
+      const requestBody: { candidatePaymentId?: string } = {};
+      const paymentId = candidatePaymentId.trim();
+      if (paymentId) requestBody.candidatePaymentId = paymentId;
+
       const response = await fetchWithAuth("/api/payments/subscriptions/reconcile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(requestBody),
       });
       const data = (await response.json().catch(() => null)) as
         | { activated?: boolean; results?: ReconcileResult[]; error?: string }
@@ -73,6 +79,19 @@ export default function RecoverSubscriptionButton({
 
   return (
     <div className={`flex flex-col items-end gap-1.5 ${className}`}>
+      <label className="flex flex-col gap-1 text-left text-[10px] font-mono text-slate-400">
+        <span>Payment ID (optional)</span>
+        <input
+          type="text"
+          value={candidatePaymentId}
+          onChange={(event) => setCandidatePaymentId(event.target.value)}
+          placeholder="pay_..."
+          autoComplete="off"
+          spellCheck={false}
+          disabled={busy}
+          className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-[11px] text-slate-200 placeholder:text-slate-600 disabled:opacity-50"
+        />
+      </label>
       <button
         type="button"
         disabled={busy}

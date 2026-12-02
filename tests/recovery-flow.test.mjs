@@ -59,78 +59,73 @@ test("subscription recovery UI invokes reconciliation via fetchWithAuth (bearer 
   assert.match(management, /router\.refresh\(\)/);
 });
 
-test("recover buttons supply the existing subscription ID as a recovery reference", () => {
+test("recovery button sends only a non-empty candidate payment ID", () => {
+  const component = readFileSync(
+    resolve(root, "components/recover-subscription-button.tsx"),
+    "utf8",
+  );
+  const signup = readFileSync(resolve(root, "app/signup/page.tsx"), "utf8");
   const navbar = readFileSync(resolve(root, "components/navbar.tsx"), "utf8");
   const dashboard = readFileSync(resolve(root, "app/dashboard/page.tsx"), "utf8");
-  // The recover request carries the existing subscription ID as a reference only;
-  // ownership is verified server-side, never trusted from the browser.
-  assert.match(navbar, /subscriptionId:\s*"sub_U4KEhznOepCi7z"/);
-  assert.match(dashboard, /subscriptionId:\s*"sub_U4KEhznOepCi7z"/);
+  assert.match(component, /value=\{candidatePaymentId\}/);
+  assert.match(component, /if \(paymentId\) requestBody\.candidatePaymentId = paymentId/);
+  assert.match(component, /body:\s*JSON\.stringify\(requestBody\)/);
+  assert.match(component, /fetchWithAuth\("\/api\/payments\/subscriptions\/reconcile"/);
+  assert.match(component, /const requestBody: \{ candidatePaymentId\?: string \} = \{\}/);
+  assert.doesNotMatch(signup, /\b(?:sub|pay)_[A-Za-z0-9]+\b/);
+  assert.doesNotMatch(navbar, /\b(?:sub|pay)_[A-Za-z0-9]+\b/);
+  assert.doesNotMatch(dashboard, /\b(?:sub|pay)_[A-Za-z0-9]+\b/);
+  assert.match(dashboard, /body:\s*JSON\.stringify\(\{\}\)/);
 });
 
-test("reconcile route accepts a supplied subscription ID for direct Razorpay recovery", () => {
+test("candidate reconciliation derives the subscription ID from the fetched payment", () => {
   const route = readFileSync(resolve(root, "app/api/payments/subscriptions/reconcile/route.ts"), "utf8");
-  assert.match(route, /subscriptionId/);
-  assert.match(route, /recoverSuppliedSubscription/);
-  assert.match(route, /results\.length === 0 && suppliedSubscriptionId/);
-  // Does not trust the browser-supplied ID as ownership proof.
-  assert.match(route, /notes\.userId !== userId/);
-  assert.doesNotMatch(route, /subscriptionId === authUser\.id/);
+  assert.match(route, /verifyCandidateSubscriptionRecovery/);
+  assert.match(route, /fetchProviderPayment: \(paymentId\) => razorpay\.payments\.fetch\(paymentId\)/);
+  assert.match(route, /fetchProviderSubscription: \(subscriptionId\) =>/);
+  assert.match(route, /fetchProviderPlan: \(planId\) => razorpay\.plans\.fetch\(planId\)/);
+  assert.match(route, /candidatePaymentId/);
+  assert.doesNotMatch(route, /requestBody\.subscriptionId/);
 });
 
-test("reconcile direct recovery fetches the subscription from Razorpay and verifies plan/status", () => {
+test("candidate recovery verifies ownership, configured plan, active status, and billing period before RPC", () => {
   const route = readFileSync(resolve(root, "app/api/payments/subscriptions/reconcile/route.ts"), "utf8");
-  assert.match(route, /razorpay\.subscriptions\.fetch\(subscriptionId\)/);
-  // Product is determined from the provider plan amount, not plan-id env vars.
-  assert.match(route, /SUBSCRIPTION_PRODUCTS/);
-  assert.doesNotMatch(route, /getSubscriptionPlanId/);
-  // Only open/recoverable statuses proceed.
-  assert.match(route, /OPEN_STATUSES\.includes\(providerStatus\)/);
+  const helper = readFileSync(resolve(root, "lib/razorpay-subscriptions.ts"), "utf8");
+  assert.match(helper, /notes\.userId !== authenticatedUserId/);
+  assert.match(helper, /storedSubscription\.user_id !== authenticatedUserId/);
+  assert.match(helper, /providerSubscription\.status !== "active"/);
+  assert.match(helper, /providerPlan\.id !== configuredPlanId/);
+  assert.match(helper, /providerPlan\.item\.amount !== productConfig\.amount/);
+  assert.match(helper, /providerPlan\.item\.currency !== productConfig\.currency/);
+  assert.match(helper, /payment\.id !== candidatePaymentId/);
+  assert.match(helper, /payment\.captured !== true/);
+  assert.match(helper, /payment\.subscription_id !== providerSubscription\.id/);
+  assert.match(helper, /payment\.amount !== productConfig\.amount/);
+  assert.match(helper, /payment\.currency !== productConfig\.currency/);
+  assert.match(helper, /Date\.parse\(currentEnd\) <= Date\.parse\(currentStart\)/);
+  const verifiedAt = route.indexOf("const verified = await verifyCandidateSubscriptionRecovery");
+  const activationAt = route.indexOf('admin.rpc("record_razorpay_subscription_event"', verifiedAt);
+  assert.ok(verifiedAt >= 0 && activationAt > verifiedAt);
 });
 
-test("reconcile direct recovery rejects subscription belonging to another user", () => {
+test("empty candidate keeps the authenticated user's invoice and payment-list recovery path", () => {
   const route = readFileSync(resolve(root, "app/api/payments/subscriptions/reconcile/route.ts"), "utf8");
-  // Ownership via server-set subscription notes; browser-supplied ID is reference only.
-  assert.match(route, /notes\.userId !== userId/);
-  assert.match(route, /Subscription does not belong to this account/);
+  assert.match(route, /if \(candidatePaymentId\)/);
+  assert.match(route, /\.eq\("user_id", authUser\.id\)/);
+  assert.match(route, /razorpay\.invoices\.all/);
+  assert.match(route, /razorpay\.payments\.all/);
+  assert.match(route, /if \(!captured \|\| !currentEnd\)/);
 });
 
-test("reconcile direct recovery requires captured payment and billing period before activation", () => {
-  const route = readFileSync(resolve(root, "app/api/payments/subscriptions/reconcile/route.ts"), "utf8");
-  assert.match(route, /findCapturedSubscriptionPayment/);
-  assert.match(route, /invoices\.all/);
-  assert.match(route, /subscription_id:\s*subscriptionId/);
-  assert.match(route, /!captured \|\| !currentStart \|\| !currentEnd/);
-  assert.match(route, /outcome:\s*"no_capture"/);
-});
-
-test("reconcile direct recovery activates via the idempotent subscription event RPC", () => {
+test("candidate recovery activates through the existing registration and idempotent event RPCs", () => {
   const route = readFileSync(resolve(root, "app/api/payments/subscriptions/reconcile/route.ts"), "utf8");
   assert.match(route, /record_razorpay_subscription_event/);
   assert.match(route, /p_event_type:\s*"subscription\.charged"/);
-  assert.match(route, /p_payment_id:\s*captured\.id/);
-  assert.match(route, /p_payment_amount:\s*productConfig\.amount/);
+  assert.match(route, /p_payment_id:\s*verified\.paymentId/);
+  assert.match(route, /p_payment_amount:\s*product\.amount/);
+  assert.match(route, /register_razorpay_subscription/);
   // No direct table writes — registration and activation go through RPCs only.
   assert.doesNotMatch(route, /from\("razorpay_subscriptions"\)\.insert/);
   assert.doesNotMatch(route, /from\("razorpay_subscriptions"\)\.update/);
-  assert.doesNotMatch(route, /body\.user_id|body\.plan|body\.amount/);
-});
-
-test("reconcile direct recovery registers a missing subscription row through the secure RPC", () => {
-  const route = readFileSync(resolve(root, "app/api/payments/subscriptions/reconcile/route.ts"), "utf8");
-  assert.match(route, /register_razorpay_subscription/);
-  assert.match(route, /p_user_id:\s*userId/);
-  assert.match(route, /p_status:\s*"created"/);
-  assert.match(route, /p_total_count:\s*100/);
-});
-
-test("reconcile direct recovery handles missing ownership metadata", () => {
-  const route = readFileSync(resolve(root, "app/api/payments/subscriptions/reconcile/route.ts"), "utf8");
-  // If notes.userId is absent or does not match the authenticated user, recovery is rejected.
-  assert.match(route, /notes\.userId !== userId/);
-});
-
-test("reconcile direct recovery returns no_capture for uncaptured payments", () => {
-  const route = readFileSync(resolve(root, "app/api/payments/subscriptions/reconcile/route.ts"), "utf8");
-  assert.match(route, /reason:\s*captured \? "missing_billing_period" : "no_captured_payment"/);
+  assert.doesNotMatch(route, /requestBody\.user_id|requestBody\.plan|requestBody\.amount/);
 });

@@ -94,7 +94,7 @@ export default function Navbar() {
       const response = await fetchWithAuth("/api/payments/subscriptions/reconcile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ subscriptionId: "sub_U4KEhznOepCi7z" }),
+        body: JSON.stringify({}),
       });
       const data = (await response.json().catch(() => null)) as
         | { activated?: boolean; results?: Array<{ outcome: string }>; error?: string }

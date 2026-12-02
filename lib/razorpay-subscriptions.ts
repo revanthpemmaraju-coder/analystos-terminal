@@ -93,6 +93,170 @@ function isProviderId(value: unknown, prefix: string): value is string {
   return typeof value === "string" && new RegExp(`^${prefix}_[A-Za-z0-9]+$`).test(value);
 }
 
+export interface VerifiedCandidateSubscriptionRecovery {
+  paymentId: string;
+  subscriptionId: string;
+  product: SubscriptionProduct;
+  planId: string;
+  providerStatus: "active";
+  paidCount: number;
+  currentStart: string;
+  currentEnd: string;
+  endedAt: string | null;
+  storedSubscription: StoredRazorpaySubscription | null;
+}
+
+export interface CandidateSubscriptionRecoveryDependencies {
+  fetchProviderPayment: (paymentId: string) => Promise<unknown>;
+  fetchProviderSubscription: (subscriptionId: string) => Promise<unknown>;
+  fetchProviderPlan: (planId: string) => Promise<unknown>;
+  getStoredSubscription: (subscriptionId: string) => Promise<StoredRazorpaySubscription | null>;
+  getConfiguredPlanId: (product: SubscriptionProduct) => string | null;
+}
+
+function providerTimestampToIso(value: unknown): string | null {
+  if (value === null || value === undefined || (typeof value === "number" && value <= 0)) {
+    return null;
+  }
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    throw new SubscriptionValidationError("Subscription returned an invalid period timestamp.");
+  }
+  const date = new Date(value * 1000);
+  if (!Number.isFinite(date.getTime())) {
+    throw new SubscriptionValidationError("Subscription returned an invalid period timestamp.");
+  }
+  return date.toISOString();
+}
+
+export async function verifyCandidateSubscriptionRecovery(
+  candidatePaymentId: string,
+  authenticatedUserId: string,
+  dependencies: CandidateSubscriptionRecoveryDependencies,
+): Promise<VerifiedCandidateSubscriptionRecovery> {
+  if (!isProviderId(candidatePaymentId, "pay")) {
+    throw new SubscriptionValidationError("Candidate payment ID is invalid.");
+  }
+
+  const payment = await dependencies.fetchProviderPayment(candidatePaymentId);
+  if (
+    !isRecord(payment) ||
+    payment.id !== candidatePaymentId ||
+    payment.status !== "captured" ||
+    payment.captured !== true ||
+    !isProviderId(payment.subscription_id, "sub")
+  ) {
+    throw new SubscriptionValidationError("Candidate payment is not a verified subscription capture.");
+  }
+
+  const subscriptionId = payment.subscription_id;
+  const [providerSubscription, storedSubscription] = await Promise.all([
+    dependencies.fetchProviderSubscription(subscriptionId),
+    dependencies.getStoredSubscription(subscriptionId),
+  ]);
+  if (
+    !isRecord(providerSubscription) ||
+    providerSubscription.id !== subscriptionId ||
+    providerSubscription.status !== "active" ||
+    !isProviderId(providerSubscription.plan_id, "plan")
+  ) {
+    throw new SubscriptionValidationError("Provider subscription is not active or valid.");
+  }
+
+  const notes = isRecord(providerSubscription.notes) ? providerSubscription.notes : {};
+  if (
+    notes.userId !== authenticatedUserId ||
+    (storedSubscription !== null && storedSubscription.user_id !== authenticatedUserId)
+  ) {
+    throw new SubscriptionValidationError("Subscription does not belong to this account.");
+  }
+
+  const products: SubscriptionProduct[] = ["starter_node", "ai_copilot"];
+  let product: SubscriptionProduct | null = null;
+  if (storedSubscription) {
+    if (!isSubscriptionProduct(storedSubscription.product)) {
+      throw new SubscriptionValidationError("Stored subscription product is invalid.");
+    }
+    product = storedSubscription.product;
+  } else {
+    product =
+      products.find(
+        (candidate) =>
+          dependencies.getConfiguredPlanId(candidate) === providerSubscription.plan_id,
+      ) ?? null;
+  }
+  if (!product) {
+    throw new SubscriptionValidationError("Subscription plan does not match an allowed product.");
+  }
+
+  const productConfig = SUBSCRIPTION_PRODUCTS[product];
+  const configuredPlanId = dependencies.getConfiguredPlanId(product);
+  if (
+    !configuredPlanId ||
+    providerSubscription.plan_id !== configuredPlanId ||
+    notes.product !== product ||
+    notes.entitlement !== productConfig.entitlement ||
+    (storedSubscription !== null &&
+      (storedSubscription.razorpay_plan_id !== configuredPlanId ||
+        storedSubscription.product !== product ||
+        storedSubscription.entitlement !== productConfig.entitlement ||
+        storedSubscription.amount !== productConfig.amount ||
+        storedSubscription.currency !== productConfig.currency))
+  ) {
+    throw new SubscriptionValidationError("Subscription does not match the configured product plan.");
+  }
+
+  const providerPlan = await dependencies.fetchProviderPlan(configuredPlanId);
+  if (
+    !isRecord(providerPlan) ||
+    providerPlan.id !== configuredPlanId ||
+    providerPlan.period !== "monthly" ||
+    providerPlan.interval !== 1 ||
+    !isRecord(providerPlan.item) ||
+    providerPlan.item.amount !== productConfig.amount ||
+    providerPlan.item.currency !== productConfig.currency
+  ) {
+    throw new SubscriptionValidationError("Provider plan does not match the configured product.");
+  }
+
+  if (
+    payment.subscription_id !== providerSubscription.id ||
+    payment.amount !== productConfig.amount ||
+    payment.currency !== productConfig.currency
+  ) {
+    throw new SubscriptionValidationError("Candidate payment does not match the configured subscription plan.");
+  }
+
+  const currentStart = providerTimestampToIso(providerSubscription.current_start);
+  const currentEnd = providerTimestampToIso(providerSubscription.current_end);
+  if (
+    !currentStart ||
+    !currentEnd ||
+    Date.parse(currentEnd) <= Date.parse(currentStart)
+  ) {
+    throw new SubscriptionValidationError("Subscription billing period is invalid.");
+  }
+
+  const paidCount = providerSubscription.paid_count;
+  return {
+    paymentId: candidatePaymentId,
+    subscriptionId,
+    product,
+    planId: configuredPlanId,
+    providerStatus: "active",
+    paidCount:
+      typeof paidCount === "number" &&
+      Number.isSafeInteger(paidCount) &&
+      paidCount >= 0 &&
+      paidCount <= SUBSCRIPTION_CYCLE_COUNT
+        ? paidCount
+        : 0,
+    currentStart,
+    currentEnd,
+    endedAt: providerTimestampToIso(providerSubscription.ended_at),
+    storedSubscription,
+  };
+}
+
 function unixSecondsToIso(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   if (typeof value !== "number" || !Number.isSafeInteger(value)) {

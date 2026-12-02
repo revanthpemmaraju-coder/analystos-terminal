@@ -19,12 +19,16 @@ import {
   SUBSCRIPTION_PRODUCTS,
   SubscriptionValidationError,
   validateProviderSubscription,
+  verifyCandidateSubscriptionRecovery,
   verifySubscriptionSignature,
 } from "../lib/razorpay-subscriptions.ts";
 import { getRazorpayErrorDetails } from "../lib/razorpay.ts";
 import { getBearerToken } from "../lib/auth-utils.ts";
 
 const userId = "9a7b6c5d-4e3f-2a1b-8c7d-6e5f4a3b2c1d";
+const recoverySubscriptionId = "sub_U4KEhznOepCi7z";
+const recoveryPaymentId = "pay_U4KRC6a843FG6n";
+const recoveryPlanId = "plan_StarterNode123";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const payload = {
   id: "evt_capture123",
@@ -1207,15 +1211,14 @@ test("reconcile endpoint re-verifies with Razorpay and activates via the secure 
   assert.match(route, /outcome:\s*"no_capture"/);
 });
 
-test("reconcile uses the stored plan id, not env or browser input", () => {
+test("reconcile requires the configured product plan and ignores browser subscription IDs", () => {
   const route = readFileSync(
     resolve(root, "app/api/payments/subscriptions/reconcile/route.ts"),
     "utf8",
   );
-  // Reconciliation must not depend on plan-id env vars being present (they may be
-  // unset in a broken deployment); the securely stored plan id is authoritative.
-  assert.doesNotMatch(route, /getSubscriptionPlanId/);
+  assert.match(route, /getSubscriptionPlanId/);
   assert.match(route, /stored\.razorpay_plan_id/);
+  assert.doesNotMatch(route, /requestBody\.subscriptionId/);
 });
 
 test("verify and webhook converge on one activation for the same payment in either order", async () => {
@@ -1321,6 +1324,198 @@ test("reconcile endpoint queries subscription invoices and verifies captured pay
   assert.match(route, /plan\.item\.currency !== product\.currency/);
   assert.match(route, /payment\.amount === product\.amount/);
   assert.match(route, /payment\.currency === product\.currency/);
+});
+
+function candidatePaymentResponse(overrides = {}) {
+  return {
+    id: recoveryPaymentId,
+    subscription_id: recoverySubscriptionId,
+    status: "captured",
+    captured: true,
+    amount: 250000,
+    currency: "INR",
+    ...overrides,
+  };
+}
+
+function candidateSubscriptionResponse(overrides = {}) {
+  return {
+    id: recoverySubscriptionId,
+    plan_id: recoveryPlanId,
+    status: "active",
+    current_start: 1763164800,
+    current_end: 1765756800,
+    ended_at: 0,
+    paid_count: 1,
+    notes: { userId, product: "starter_node", entitlement: "pro" },
+    ...overrides,
+  };
+}
+
+function storedRecoverySubscription(overrides = {}) {
+  return {
+    razorpay_subscription_id: recoverySubscriptionId,
+    razorpay_plan_id: recoveryPlanId,
+    user_id: userId,
+    product: "starter_node",
+    entitlement: "pro",
+    amount: 250000,
+    currency: "INR",
+    status: "created",
+    paid_through: null,
+    ...overrides,
+  };
+}
+
+function candidateRecoveryDependencies(overrides = {}) {
+  const calls = [];
+  const payment = overrides.payment ?? candidatePaymentResponse();
+  const subscription = overrides.subscription ?? candidateSubscriptionResponse();
+  const plan = overrides.plan ?? {
+    id: recoveryPlanId,
+    period: "monthly",
+    interval: 1,
+    item: { amount: 250000, currency: "INR" },
+  };
+  const storedSubscription =
+    overrides.storedSubscription === undefined
+      ? storedRecoverySubscription()
+      : overrides.storedSubscription;
+
+  return {
+    calls,
+    dependencies: {
+      fetchProviderPayment: async (paymentId) => {
+        calls.push(["payment", paymentId]);
+        return payment;
+      },
+      fetchProviderSubscription: async (subscriptionId) => {
+        calls.push(["subscription", subscriptionId]);
+        return subscription;
+      },
+      fetchProviderPlan: async (planId) => {
+        calls.push(["plan", planId]);
+        return plan;
+      },
+      getStoredSubscription: async (subscriptionId) => {
+        calls.push(["stored", subscriptionId]);
+        return storedSubscription;
+      },
+      getConfiguredPlanId: (product) =>
+        product === "starter_node" ? recoveryPlanId : "plan_Copilot123",
+    },
+  };
+}
+
+test("candidate recovery verifies and accepts a captured payment for the user's active subscription", async () => {
+  const { calls, dependencies } = candidateRecoveryDependencies();
+  const result = await verifyCandidateSubscriptionRecovery(
+    recoveryPaymentId,
+    userId,
+    dependencies,
+  );
+  assert.equal(result.paymentId, recoveryPaymentId);
+  assert.equal(result.subscriptionId, recoverySubscriptionId);
+  assert.equal(result.product, "starter_node");
+  assert.equal(result.providerStatus, "active");
+  assert.ok(Date.parse(result.currentEnd) > Date.parse(result.currentStart));
+  assert.deepEqual(calls[0], ["payment", recoveryPaymentId]);
+  assert.ok(calls.some(([kind, id]) => kind === "subscription" && id === recoverySubscriptionId));
+  assert.ok(calls.some(([kind, id]) => kind === "plan" && id === recoveryPlanId));
+});
+
+test("candidate recovery rejects a subscription owned by another user", async () => {
+  const { dependencies } = candidateRecoveryDependencies({
+    storedSubscription: storedRecoverySubscription({ user_id: "other-user" }),
+  });
+  await assert.rejects(
+    verifyCandidateSubscriptionRecovery(recoveryPaymentId, userId, dependencies),
+    SubscriptionValidationError,
+  );
+});
+
+test("candidate recovery rejects a provider subscription on the wrong configured plan", async () => {
+  const { dependencies } = candidateRecoveryDependencies({
+    subscription: candidateSubscriptionResponse({ plan_id: "plan_Wrong123" }),
+  });
+  await assert.rejects(
+    verifyCandidateSubscriptionRecovery(recoveryPaymentId, userId, dependencies),
+    SubscriptionValidationError,
+  );
+});
+
+test("candidate recovery rejects an amount mismatch", async () => {
+  const { dependencies } = candidateRecoveryDependencies({
+    payment: candidatePaymentResponse({ amount: 249900 }),
+  });
+  await assert.rejects(
+    verifyCandidateSubscriptionRecovery(recoveryPaymentId, userId, dependencies),
+    SubscriptionValidationError,
+  );
+});
+
+test("candidate recovery rejects a currency mismatch", async () => {
+  const { dependencies } = candidateRecoveryDependencies({
+    payment: candidatePaymentResponse({ currency: "USD" }),
+  });
+  await assert.rejects(
+    verifyCandidateSubscriptionRecovery(recoveryPaymentId, userId, dependencies),
+    SubscriptionValidationError,
+  );
+});
+
+test("candidate recovery rejects an uncaptured payment", async () => {
+  const { dependencies } = candidateRecoveryDependencies({
+    payment: candidatePaymentResponse({ status: "authorized", captured: false }),
+  });
+  await assert.rejects(
+    verifyCandidateSubscriptionRecovery(recoveryPaymentId, userId, dependencies),
+    SubscriptionValidationError,
+  );
+});
+
+test("candidate recovery rejects a provider response with a different payment ID", async () => {
+  const { dependencies } = candidateRecoveryDependencies({
+    payment: candidatePaymentResponse({ id: "pay_Different123" }),
+  });
+  await assert.rejects(
+    verifyCandidateSubscriptionRecovery(recoveryPaymentId, userId, dependencies),
+    SubscriptionValidationError,
+  );
+});
+
+test("candidate recovery rejects an inactive subscription", async () => {
+  const { dependencies } = candidateRecoveryDependencies({
+    subscription: candidateSubscriptionResponse({ status: "paused" }),
+  });
+  await assert.rejects(
+    verifyCandidateSubscriptionRecovery(recoveryPaymentId, userId, dependencies),
+    SubscriptionValidationError,
+  );
+});
+
+test("candidate recovery rejects an invalid billing period", async () => {
+  const { dependencies } = candidateRecoveryDependencies({
+    subscription: candidateSubscriptionResponse({
+      current_start: 1765756800,
+      current_end: 1763164800,
+    }),
+  });
+  await assert.rejects(
+    verifyCandidateSubscriptionRecovery(recoveryPaymentId, userId, dependencies),
+    SubscriptionValidationError,
+  );
+});
+
+test("candidate recovery verifies ownership from trusted provider notes when no row exists yet", async () => {
+  const { dependencies } = candidateRecoveryDependencies({ storedSubscription: null });
+  const result = await verifyCandidateSubscriptionRecovery(
+    recoveryPaymentId,
+    userId,
+    dependencies,
+  );
+  assert.equal(result.storedSubscription, null);
+  assert.equal(result.subscriptionId, recoverySubscriptionId);
 });
 
 test("subscription verification rejects wrong ownership, wrong plan id, and uncaptured payments", () => {

@@ -8,7 +8,7 @@
 // trusts browser input, is idempotent (deterministic evt_ id + monotonic
 // paid_through), and prints no secrets.
 //
-// Usage: node scripts/reconcile-subscription.mjs [razorpay_subscription_id]
+// Usage: node scripts/reconcile-subscription.mjs <razorpay_subscription_id>
 
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -69,9 +69,9 @@ async function main() {
     }
   }
 
-  const subscriptionId = process.argv[2] || "sub_U4KEhznOepCi7z";
+  const subscriptionId = process.argv[2];
   if (!/^sub_[A-Za-z0-9]+$/.test(subscriptionId)) {
-    console.error("[reconcile] invalid subscription id");
+    console.error("[reconcile] provide a valid subscription id");
     process.exit(2);
   }
 
