@@ -590,7 +590,9 @@ export async function POST(req: NextRequest) {
     if (isGeneralMarket) {
       try {
         const indices = await fetchIndexQuotes();
-        indicesContext = indices.map(idx => `- ${idx.name}: ${idx.value} (${idx.change >= 0 ? "+" : ""}${idx.changePercent.toFixed(2)}%)`).join("\n");
+        indicesContext = indices.length
+          ? indices.map(idx => `- ${idx.name}: ${idx.value} (${idx.change >= 0 ? "+" : ""}${idx.changePercent.toFixed(2)}%)`).join("\n")
+          : "Live index quotes are currently unavailable. Do not infer or invent index levels or percentage changes.";
       } catch (e) {
         console.error("Unable to fetch index quotes:", e instanceof Error ? e.message : "Unknown error");
         indicesContext = "Live index quotes are currently unavailable. Do not infer or invent index levels or percentage changes.";
@@ -599,7 +601,10 @@ export async function POST(req: NextRequest) {
       try {
         const defaults = ["RELIANCE", "TCS", "HDFCBANK", "INFY", "AAPL", "NVDA", "TSLA"];
         const moverQuotes = await Promise.all(defaults.map(s => fetchQuote(s)));
-        moversContext = moverQuotes.filter(Boolean).map(q => `- ${q!.displaySymbol} (${q!.name}): ${q!.price} (${q!.changePercent >= 0 ? "+" : ""}${q!.changePercent}%)`).join("\n");
+        const availableMovers = moverQuotes.filter(Boolean);
+        moversContext = availableMovers.length
+          ? availableMovers.map(q => `- ${q!.displaySymbol} (${q!.name}): ${q!.price} (${q!.changePercent >= 0 ? "+" : ""}${q!.changePercent}%)`).join("\n")
+          : "Live market-mover quotes are currently unavailable. Do not infer or invent prices or percentage changes.";
       } catch (e) {
         console.error("Unable to fetch market movers:", e instanceof Error ? e.message : "Unknown error");
         moversContext = "Live market-mover quotes are currently unavailable. Do not infer or invent prices or percentage changes.";
