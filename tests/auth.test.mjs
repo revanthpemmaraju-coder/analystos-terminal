@@ -222,3 +222,24 @@ test("the AI quota RPC remains atomic and enforces plan-specific daily limits", 
   assert.match(migration, /Unexpected direct EXECUTE grant remains/);
   assert.match(migration, /has_any_column_privilege\('service_role', usage_oid, 'REFERENCES'\)/);
 });
+
+
+test("public quote stream has strict provider-usage bounds and same-origin protection", () => {
+  const route = readFileSync(resolve(root, "app/api/stocks/stream/route.ts"), "utf8");
+  assert.match(route, /const MAX_SYMBOLS = 10/);
+  assert.match(route, /const MIN_INTERVAL_MS = 10_000/);
+  assert.match(route, /const MAX_STREAM_MS = 4 \* 60_000/);
+  assert.match(route, /const MAX_TICKS = 24/);
+  assert.match(route, /if \(closed \|\| inFlight \|\| ticks >= MAX_TICKS\)/);
+  assert.match(route, /new URL\(origin\)\.host !== new URL\(req\.url\)\.host/);
+  assert.match(route, /req\.signal\.addEventListener\("abort", close/);
+  assert.match(route, /\.slice\(0, MAX_SYMBOLS\)/);
+});
+
+test("stock detail does not invent zero fundamentals and uses quote currency", () => {
+  const page = readFileSync(resolve(root, "app/stocks/[ticker]/page.tsx"), "utf8");
+  assert.doesNotMatch(page, /stock\.(?:pe|pb|evEbitda|roe|debtEquity) \|\| 0/);
+  assert.match(page, /Verified fundamentals data not connected/);
+  assert.match(page, /liveQuote\?\.currency \|\| stock\.currency/);
+  assert.match(page, /stock\.currency/);
+});
