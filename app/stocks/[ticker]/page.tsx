@@ -100,7 +100,7 @@ export default function StockDetailPage() {
   useEffect(() => {
     if (typeof window === "undefined" || !ticker) return;
     const es = new EventSource(
-      `/api/stocks/stream?symbols=${encodeURIComponent(ticker)}&intervalMs=6000`
+      `/api/stocks/stream?symbols=${encodeURIComponent(ticker)}&intervalMs=10000`
     );
 
     const onQuotes = (ev: MessageEvent) => {
