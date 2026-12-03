@@ -50,7 +50,7 @@ export default function PortfolioPage() {
     if (!tickerKey) return;
 
     const es = new EventSource(
-      `/api/stocks/stream?symbols=${encodeURIComponent(tickerKey)}&intervalMs=8000`
+      `/api/stocks/stream?symbols=${encodeURIComponent(tickerKey)}&intervalMs=10000`
     );
 
     const onQuotes = (ev: MessageEvent) => {
