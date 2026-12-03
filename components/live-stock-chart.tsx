@@ -113,7 +113,7 @@ export default function LiveStockChart({
 
     const url = `/api/stocks/stream?symbols=${encodeURIComponent(
       symbol
-    )}&intervalMs=5000`;
+    )}&intervalMs=10000`;
     const es = new EventSource(url);
 
     const onReady = () => setStreamStatus("live");
