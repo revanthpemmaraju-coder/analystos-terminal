@@ -13,7 +13,7 @@ import {
 import { RefreshCw, TrendingUp } from "lucide-react";
 import StockSearchInput, { StockSearchSelection } from "@/components/stock-search-input";
 import type { ChartRange } from "@/lib/market-data";
-import { fetchWithAuth } from "@/lib/supabase";
+import { startAuthenticatedStockStream } from "@/lib/stock-stream-client";
 
 const RANGES: { id: ChartRange; label: string }[] = [
   { id: "1d", label: "1D" },
@@ -107,64 +107,37 @@ export default function LiveStockChart({
     return () => clearTimeout(t);
   }, [loadChart]);
 
-  // Obtain a short-lived, one-use ticket with the authenticated Supabase session,
-  // then open EventSource (which cannot attach the bearer header itself).
+  // Authenticated SSE tickets renew before the server's four-minute lease expires.
   useEffect(() => {
     if (typeof window === "undefined" || !symbol) return;
-    const controller = new AbortController();
-    let es: EventSource | null = null;
-    const t = setTimeout(() => setStreamStatus("connecting"), 0);
-
-    void (async () => {
-      try {
-        const ticketResponse = await fetchWithAuth("/api/stocks/stream-ticket", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ symbols: symbol, intervalMs: 10_000 }),
-          signal: controller.signal,
-        });
-        if (!ticketResponse.ok) throw new Error("Authenticated quote stream unavailable");
-        const { ticket } = await ticketResponse.json();
-        if (controller.signal.aborted || typeof ticket !== "string") return;
-
-        es = new EventSource(`/api/stocks/stream?ticket=${encodeURIComponent(ticket)}`);
-        const onReady = () => setStreamStatus("live");
-        const onQuotes = (ev: MessageEvent) => {
-          try {
-            const payload = JSON.parse(ev.data);
-            if (!Array.isArray(payload)) return;
-            const row = payload.find(
-              (x) => x?.ok && x?.quote?.displaySymbol?.toUpperCase() === symbol.toUpperCase()
-            );
-            if (row?.quote) {
-              setQuote({
-                name: row.quote.name,
-                price: row.quote.price,
-                change: row.quote.change,
-                changePercent: row.quote.changePercent,
-                currency: row.quote.currency,
-                displaySymbol: row.quote.displaySymbol,
-              });
-              setLastTick(row.ts || new Date().toISOString());
-              setStreamStatus("live");
-            }
-          } catch {
-            /* ignore */
+    return startAuthenticatedStockStream({
+      symbols: symbol,
+      intervalMs: 10_000,
+      onStatus: setStreamStatus,
+      onQuotes: (ev) => {
+        try {
+          const payload = JSON.parse(ev.data);
+          if (!Array.isArray(payload)) return;
+          const row = payload.find(
+            (x) => x?.ok && x?.quote?.displaySymbol?.toUpperCase() === symbol.toUpperCase()
+          );
+          if (row?.quote) {
+            setQuote({
+              name: row.quote.name,
+              price: row.quote.price,
+              change: row.quote.change,
+              changePercent: row.quote.changePercent,
+              currency: row.quote.currency,
+              displaySymbol: row.quote.displaySymbol,
+            });
+            setLastTick(row.ts || new Date().toISOString());
+            setStreamStatus("live");
           }
-        };
-        es.addEventListener("ready", onReady as any);
-        es.addEventListener("quotes", onQuotes as any);
-        es.onerror = () => setStreamStatus("offline");
-      } catch {
-        if (!controller.signal.aborted) setStreamStatus("offline");
-      }
-    })();
-
-    return () => {
-      clearTimeout(t);
-      controller.abort();
-      es?.close();
-    };
+        } catch {
+          /* ignore */
+        }
+      },
+    });
   }, [symbol]);
 
   useEffect(() => {
