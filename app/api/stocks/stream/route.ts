@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { fetchQuoteRealtime } from "@/lib/market-data";
-import { verifyStockStreamTicket } from "@/lib/stock-stream-ticket";
+import { verifyStockStreamTicket, type StockStreamTicketClaims } from "@/lib/stock-stream-ticket";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -31,7 +31,7 @@ export async function GET(req: NextRequest) {
   }
 
   const ticket = new URL(req.url).searchParams.get("ticket") || "";
-  let claims;
+  let claims: StockStreamTicketClaims | null;
   try {
     claims = verifyStockStreamTicket(ticket);
   } catch {
