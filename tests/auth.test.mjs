@@ -224,16 +224,48 @@ test("the AI quota RPC remains atomic and enforces plan-specific daily limits", 
 });
 
 
-test("public quote stream has strict provider-usage bounds and same-origin protection", () => {
+test("quote streams require authenticated one-time tickets and durable global rate limiting", () => {
+  const ticketRoute = readFileSync(resolve(root, "app/api/stocks/stream-ticket/route.ts"), "utf8");
   const route = readFileSync(resolve(root, "app/api/stocks/stream/route.ts"), "utf8");
-  assert.match(route, /const MAX_SYMBOLS = 10/);
-  assert.match(route, /const MIN_INTERVAL_MS = 10_000/);
-  assert.match(route, /const MAX_STREAM_MS = 4 \* 60_000/);
-  assert.match(route, /const MAX_TICKS = 24/);
+  const ticketLib = readFileSync(resolve(root, "lib/stock-stream-ticket.ts"), "utf8");
+  const migration = readFileSync(resolve(root, "supabase/migrations/20261204_stock_stream_security.sql"), "utf8");
+  const chart = readFileSync(resolve(root, "components/live-stock-chart.tsx"), "utf8");
+  const stockPage = readFileSync(resolve(root, "app/stocks/[ticker]/page.tsx"), "utf8");
+
+  assert.match(ticketRoute, /getAuthenticatedUser\(req\)/);
+  assert.match(ticketRoute, /if \(!authUser\)/);
+  assert.match(ticketRoute, /MAX_SYMBOLS = 10/);
+  assert.match(ticketRoute, /issueStockStreamTicket\(authUser\.id/);
+  assert.match(ticketRoute, /Cache-Control.*no-store/);
+  assert.match(ticketLib, /createHmac\("sha256"/);
+  assert.match(ticketLib, /timingSafeEqual/);
+  assert.match(ticketLib, /randomUUID\(\)/);
+  assert.match(ticketLib, /exp: Math\.floor\(now \/ 1000\) \+ 60/);
+  assert.match(ticketLib, /claims\.exp <= Math\.floor\(now \/ 1000\)/);
+
+  assert.match(route, /verifyStockStreamTicket\(ticket\)/);
+  assert.match(route, /consume_stock_stream_ticket/);
+  assert.match(route, /allowed !== true/);
+  assert.match(route, /MAX_STREAM_MS = 4 \* 60_000/);
+  assert.match(route, /MAX_TICKS = 24/);
   assert.match(route, /if \(closed \|\| inFlight \|\| ticks >= MAX_TICKS\)/);
-  assert.match(route, /new URL\(origin\)\.host !== new URL\(req\.url\)\.host/);
   assert.match(route, /req\.signal\.addEventListener\("abort", close/);
-  assert.match(route, /\.slice\(0, MAX_SYMBOLS\)/);
+  assert.doesNotMatch(route, /searchParams\.get\("symbols"\)/);
+
+  assert.match(migration, /stock_stream_ticket_claims/);
+  assert.match(migration, /stock_stream_rate_limits/);
+  assert.match(migration, /on conflict \(nonce\) do nothing/i);
+  assert.match(migration, /request_count \+ 1/);
+  assert.match(migration, /v_count > 6/);
+  assert.match(migration, /grant execute on function public\.consume_stock_stream_ticket\(uuid, uuid\) to service_role/i);
+  assert.match(migration, /revoke all on function public\.consume_stock_stream_ticket\(uuid, uuid\) from public, anon, authenticated/i);
+
+  assert.match(chart, /fetchWithAuth\("\/api\/stocks\/stream-ticket"/);
+  assert.match(chart, /new EventSource/);
+  assert.match(chart, /\/api\/stocks\/stream\?ticket=/);
+  assert.match(stockPage, /fetchWithAuth\("\/api\/stocks\/stream-ticket"/);
+  assert.match(stockPage, /new EventSource/);
+  assert.match(stockPage, /\/api\/stocks\/stream\?ticket=/);
 });
 
 test("stock detail does not invent zero fundamentals and uses quote currency", () => {
