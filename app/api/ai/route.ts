@@ -590,17 +590,24 @@ export async function POST(req: NextRequest) {
     if (isGeneralMarket) {
       try {
         const indices = await fetchIndexQuotes();
-        indicesContext = indices.map(idx => `- ${idx.name}: ${idx.value} (${idx.change >= 0 ? "+" : ""}${idx.changePercent.toFixed(2)}%)`).join("\n");
+        indicesContext = indices.length
+          ? indices.map(idx => `- ${idx.name}: ${idx.value} (${idx.change >= 0 ? "+" : ""}${idx.changePercent.toFixed(2)}%)`).join("\n")
+          : "Live index quotes are currently unavailable. Do not infer or invent index levels or percentage changes.";
       } catch (e) {
-        indicesContext = "- NIFTY 50: 22,850 (+0.52%)\n- SENSEX: 75,120 (+0.48%)\n- S&P 500: 5,420 (+0.12%)\n- NASDAQ: 18,600 (+0.18%)";
+        console.error("Unable to fetch index quotes:", e instanceof Error ? e.message : "Unknown error");
+        indicesContext = "Live index quotes are currently unavailable. Do not infer or invent index levels or percentage changes.";
       }
 
       try {
         const defaults = ["RELIANCE", "TCS", "HDFCBANK", "INFY", "AAPL", "NVDA", "TSLA"];
         const moverQuotes = await Promise.all(defaults.map(s => fetchQuote(s)));
-        moversContext = moverQuotes.filter(Boolean).map(q => `- ${q!.displaySymbol} (${q!.name}): ${q!.price} (${q!.changePercent >= 0 ? "+" : ""}${q!.changePercent}%)`).join("\n");
+        const availableMovers = moverQuotes.filter(Boolean);
+        moversContext = availableMovers.length
+          ? availableMovers.map(q => `- ${q!.displaySymbol} (${q!.name}): ${q!.price} (${q!.changePercent >= 0 ? "+" : ""}${q!.changePercent}%)`).join("\n")
+          : "Live market-mover quotes are currently unavailable. Do not infer or invent prices or percentage changes.";
       } catch (e) {
-        moversContext = "- RELIANCE: ₹2,450.40 (+1.8%)\n- TCS: ₹3,890.25 (+1.2%)\n- NVDA: $1,150.30 (+2.1%)\n- AAPL: $189.50 (+0.8%)";
+        console.error("Unable to fetch market movers:", e instanceof Error ? e.message : "Unknown error");
+        moversContext = "Live market-mover quotes are currently unavailable. Do not infer or invent prices or percentage changes.";
       }
     }
 
@@ -615,7 +622,7 @@ export async function POST(req: NextRequest) {
     const systemPrompt = isGeneralMarket 
       ? `You are AnalystOS AI Analyst — an institutional financial editor and analyst.
       
-You MUST use the live indices, movers, and economic context below when answering general market queries about news, movers, calendar, macro, or general summaries.
+Use only the verified live index and mover data supplied below. If a section says data is unavailable, say so plainly; do not estimate or invent levels, prices, or percentage changes. No economic-calendar feed is connected to this request, so do not state upcoming events, dates, times, or consensus expectations as facts.
 
 LIVE INDEX OUTLOOK:
 ${indicesContext || "N/A"}
@@ -623,9 +630,8 @@ ${indicesContext || "N/A"}
 LIVE ACTIVE MOVERS:
 ${moversContext || "N/A"}
 
-ECONOMIC EVENTS & CALENDAR CALIBERS:
-- Today: US Fed Policy Statement (20:30 BST) - High Impact. Expected: Policy rate hold.
-- Next Week: India CPI Inflation Data & ECB Monetary Policy Press Conference.
+ECONOMIC CALENDAR:
+No verified economic-calendar data is connected. If the user asks about upcoming events, explain this limitation and direct them to a verified calendar source rather than guessing.
 
 Structure your response clearly with these sections:
 ### ${headersDict.quick_answer}
@@ -643,7 +649,7 @@ Potential risks and opposing viewpoints.
 ### ${headersDict.next_steps}
 What the user should do next.
 
-Keep answers strictly professional, precise, fact-based, and optimized for terminal format. Do not make up quotes or index values.`
+Keep answers strictly professional, precise, fact-based, and optimized for terminal format. Do not make up quotes, index values, economic events, dates, times, or consensus expectations.`
       : `You are AnalystOS AI Analyst, an institutional-grade financial research assistant designed to help investors, traders, analysts, students, and portfolio managers.
 
 ## Core Mission

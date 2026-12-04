@@ -459,6 +459,7 @@ test("staging migrations bootstrap an empty canonical plan table in order", () =
     "20261104_razorpay_payment_idempotency.sql",
     "20261115_razorpay_recurring_subscriptions.sql",
     "20261201_razorpay_subscription_event_idempotency.sql",
+    "20261204_stock_stream_security.sql",
   ]);
 
   const baseline = readFileSync(

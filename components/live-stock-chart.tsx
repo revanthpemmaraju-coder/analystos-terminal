@@ -13,6 +13,7 @@ import {
 import { RefreshCw, TrendingUp } from "lucide-react";
 import StockSearchInput, { StockSearchSelection } from "@/components/stock-search-input";
 import type { ChartRange } from "@/lib/market-data";
+import { startAuthenticatedStockStream } from "@/lib/stock-stream-client";
 
 const RANGES: { id: ChartRange; label: string }[] = [
   { id: "1d", label: "1D" },
@@ -106,49 +107,37 @@ export default function LiveStockChart({
     return () => clearTimeout(t);
   }, [loadChart]);
 
-  // Real-time quote stream (SSE). Chart history still refreshes on a slower cadence.
+  // Authenticated SSE tickets renew before the server's four-minute lease expires.
   useEffect(() => {
     if (typeof window === "undefined" || !symbol) return;
-    const t = setTimeout(() => setStreamStatus("connecting"), 0);
-
-    const url = `/api/stocks/stream?symbols=${encodeURIComponent(
-      symbol
-    )}&intervalMs=5000`;
-    const es = new EventSource(url);
-
-    const onReady = () => setStreamStatus("live");
-    const onQuotes = (ev: MessageEvent) => {
-      try {
-        const payload = JSON.parse(ev.data);
-        if (!Array.isArray(payload)) return;
-        const row = payload.find(
-          (x) => x?.ok && x?.quote?.displaySymbol?.toUpperCase() === symbol.toUpperCase()
-        );
-        if (row?.quote) {
-          setQuote({
-            name: row.quote.name,
-            price: row.quote.price,
-            change: row.quote.change,
-            changePercent: row.quote.changePercent,
-            currency: row.quote.currency,
-            displaySymbol: row.quote.displaySymbol,
-          });
-          setLastTick(row.ts || new Date().toISOString());
-          setStreamStatus("live");
+    return startAuthenticatedStockStream({
+      symbols: symbol,
+      intervalMs: 10_000,
+      onStatus: setStreamStatus,
+      onQuotes: (ev) => {
+        try {
+          const payload = JSON.parse(ev.data);
+          if (!Array.isArray(payload)) return;
+          const row = payload.find(
+            (x) => x?.ok && x?.quote?.displaySymbol?.toUpperCase() === symbol.toUpperCase()
+          );
+          if (row?.quote) {
+            setQuote({
+              name: row.quote.name,
+              price: row.quote.price,
+              change: row.quote.change,
+              changePercent: row.quote.changePercent,
+              currency: row.quote.currency,
+              displaySymbol: row.quote.displaySymbol,
+            });
+            setLastTick(row.ts || new Date().toISOString());
+            setStreamStatus("live");
+          }
+        } catch {
+          /* ignore */
         }
-      } catch {
-        /* ignore */
-      }
-    };
-
-    es.addEventListener("ready", onReady as any);
-    es.addEventListener("quotes", onQuotes as any);
-    es.onerror = () => setStreamStatus("offline");
-
-    return () => {
-      clearTimeout(t);
-      es.close();
-    };
+      },
+    });
   }, [symbol]);
 
   useEffect(() => {

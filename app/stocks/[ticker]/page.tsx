@@ -4,6 +4,7 @@
 import React, { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
+import { startAuthenticatedStockStream } from "@/lib/stock-stream-client";
 import Navbar from "@/components/navbar";
 import TickerBar from "@/components/ticker-bar";
 import LiveStockChart from "@/components/live-stock-chart";
@@ -16,6 +17,7 @@ interface StockDetail {
   ticker: string;
   name: string;
   price: number;
+  currency?: string;
   change: number;
   changePercent: number;
   vol: string;
@@ -95,31 +97,29 @@ export default function StockDetailPage() {
     fetchStockDetails();
   }, [ticker]);
 
-  // Real-time quote stream
+  // Authenticated SSE tickets renew before the server's four-minute lease expires.
   useEffect(() => {
     if (typeof window === "undefined" || !ticker) return;
-    const es = new EventSource(
-      `/api/stocks/stream?symbols=${encodeURIComponent(ticker)}&intervalMs=6000`
-    );
-
-    const onQuotes = (ev: MessageEvent) => {
-      try {
-        const payload = JSON.parse(ev.data);
-        if (!Array.isArray(payload)) return;
-        const row = payload.find(
-          (x) =>
-            x?.ok &&
-            String(x.quote?.displaySymbol || "")
-              .toUpperCase()
-              .replace(/\.(NS|BO|NSE|BSE)$/i, "") === ticker.toUpperCase()
-        );
-        if (row?.quote) setLiveQuote(row.quote);
-      } catch {
-        /* ignore */
-      }
-    };
-    es.addEventListener("quotes", onQuotes as any);
-    return () => es.close();
+    return startAuthenticatedStockStream({
+      symbols: ticker,
+      intervalMs: 10_000,
+      onQuotes: (ev) => {
+        try {
+          const payload = JSON.parse(ev.data);
+          if (!Array.isArray(payload)) return;
+          const row = payload.find(
+            (x) =>
+              x?.ok &&
+              String(x.quote?.displaySymbol || "")
+                .toUpperCase()
+                .replace(/\.(NS|BO|NSE|BSE)$/i, "") === ticker.toUpperCase()
+          );
+          if (row?.quote) setLiveQuote(row.quote);
+        } catch {
+          /* ignore */
+        }
+      },
+    });
   }, [ticker]);
 
   // Institutional flow snapshot
@@ -195,9 +195,9 @@ export default function StockDetailPage() {
               {/* Price quote */}
               <div className="flex items-center space-x-6">
                 <div className="text-right">
-                  <span className="text-[10px] text-slate-500 font-bold block uppercase">CURRENT QUOTE (₹)</span>
+                  <span className="text-[10px] text-slate-500 font-bold block uppercase">CURRENT QUOTE ({liveQuote?.currency || stock.currency || "USD"})</span>
                   <span className="text-2xl font-bold text-white font-mono">
-                    ₹{Number(liveQuote?.price ?? stock.price).toFixed(2)}
+                    {(liveQuote?.currency || stock.currency) === "INR" ? "₹" : "$"}{Number(liveQuote?.price ?? stock.price).toFixed(2)}
                   </span>
                 </div>
                 
@@ -275,11 +275,11 @@ export default function StockDetailPage() {
             {/* Metrics spreadsheet grid */}
             <div className="grid grid-cols-2 md:grid-cols-3 gap-4">
               {(stock.metrics || [
-                { label: "PRICE_TO_EARNINGS (P/E)", val: `${stock.pe || 0}x`, desc: "Earnings multiplier" },
-                { label: "PRICE_TO_BOOK (P/B)", val: `${stock.pb || 0}x`, desc: "Net asset premium" },
-                { label: "EV_TO_EBITDA", val: `${stock.evEbitda || 0}x`, desc: "Operating value" },
-                { label: "RETURN_ON_EQUITY (ROE)", val: `${stock.roe || 0}%`, desc: "Equity reinvestment" },
-                { label: "DEBT_TO_EQUITY", val: `${stock.debtEquity || 0}x`, desc: "Consolidated leverage" },
+                { label: "PRICE_TO_EARNINGS (P/E)", val: "N/A", desc: "Verified fundamentals data not connected" },
+                { label: "PRICE_TO_BOOK (P/B)", val: "N/A", desc: "Verified fundamentals data not connected" },
+                { label: "EV_TO_EBITDA", val: "N/A", desc: "Verified fundamentals data not connected" },
+                { label: "RETURN_ON_EQUITY (ROE)", val: "N/A", desc: "Verified fundamentals data not connected" },
+                { label: "DEBT_TO_EQUITY", val: "N/A", desc: "Verified fundamentals data not connected" },
               ]).concat([
                 { label: "VOLUME", val: stock.vol, desc: "Liquid daily shares" },
                 { label: "52W_HIGH (₹)", val: `${stock.high52 != null ? stock.high52.toFixed(2) : "N/A"}`, desc: "Channel ceiling limit" },
