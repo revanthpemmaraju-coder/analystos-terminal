@@ -257,6 +257,11 @@ test("quote streams require authenticated one-time tickets and durable global ra
   assert.match(migration, /on conflict \(nonce\) do nothing/i);
   assert.match(migration, /request_count \+ 1/);
   assert.match(migration, /v_count > 6/);
+  assert.match(migration, /pg_advisory_xact_lock/);
+  assert.match(migration, /v_active_count > 2/);
+  assert.match(migration, /expires_at > v_now/);
+  assert.match(migration, /create or replace function public\.release_stock_stream_ticket/);
+  assert.match(route, /release_stock_stream_ticket/);
   assert.match(migration, /grant execute on function public\.consume_stock_stream_ticket\(uuid, uuid\) to service_role/i);
   assert.match(migration, /revoke all on function public\.consume_stock_stream_ticket\(uuid, uuid\) from public, anon, authenticated/i);
 
