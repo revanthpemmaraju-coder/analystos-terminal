@@ -56,6 +56,7 @@ export async function GET(req: NextRequest) {
   const symbols = claims.symbols;
   const intervalMs = claims.intervalMs;
   const encoder = new TextEncoder();
+  let closeStream: (() => void) | null = null;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       let closed = false;
@@ -82,6 +83,8 @@ export async function GET(req: NextRequest) {
           // The client may already have disconnected.
         }
       };
+
+      closeStream = close;
 
       const send = (event: string, data: unknown) => {
         if (closed) return;
@@ -130,7 +133,7 @@ export async function GET(req: NextRequest) {
       if (req.signal.aborted) close();
     },
     cancel() {
-      // Stream cancellation is also handled through the request abort signal.
+      closeStream?.();
     },
   });
 
