@@ -10,8 +10,36 @@ import {
   validateSignupInput,
 } from "../lib/auth-errors.ts";
 import { getLimit } from "../lib/entitlements.ts";
+import { issueStockStreamTicket, verifyStockStreamTicket } from "../lib/stock-stream-ticket.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+test("stock stream tickets are signed, short-lived, and tamper-resistant", () => {
+  const originalSecret = process.env.STOCK_STREAM_TICKET_SECRET;
+  process.env.STOCK_STREAM_TICKET_SECRET = "unit-test-stock-stream-secret-with-sufficient-length";
+  try {
+    const now = Date.UTC(2026, 11, 4, 12, 0, 0);
+    const ticket = issueStockStreamTicket(
+      "123e4567-e89b-42d3-a456-426614174000",
+      ["AAPL", "MSFT"],
+      10_000,
+      now,
+    );
+    const claims = verifyStockStreamTicket(ticket, now + 1_000);
+    assert.equal(claims?.sub, "123e4567-e89b-42d3-a456-426614174000");
+    assert.deepEqual(claims?.symbols, ["AAPL", "MSFT"]);
+    assert.equal(claims?.intervalMs, 10_000);
+    assert.equal(verifyStockStreamTicket(ticket, now + 61_000), null);
+    assert.equal(
+      verifyStockStreamTicket(`${ticket.split(".")[0]}.YmFk`, now + 1_000),
+      null,
+    );
+  } finally {
+    if (originalSecret === undefined) delete process.env.STOCK_STREAM_TICKET_SECRET;
+    else process.env.STOCK_STREAM_TICKET_SECRET = originalSecret;
+  }
+});
+
 
 test("Supabase public config is resolved lazily by the shared client", async () => {
   const originalUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
