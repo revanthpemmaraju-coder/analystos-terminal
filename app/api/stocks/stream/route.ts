@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { fetchQuoteRealtime } from "@/lib/market-data";
 import { verifyStockStreamTicket } from "@/lib/stock-stream-ticket";
@@ -24,16 +24,21 @@ export async function GET(req: NextRequest) {
     return new Response("forbidden origin", { status: 403 });
   }
 
-  const ticket = new URL(req.url).searchParams.get("ticket") || "";
-  const claims = verifyStockStreamTicket(ticket);
-  if (!claims) {
-    return new Response("valid, unexpired stream ticket required", { status: 401 });
-  }
-
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!supabaseUrl || !serviceKey) {
     return new Response("quote streaming is not configured", { status: 503 });
+  }
+
+  const ticket = new URL(req.url).searchParams.get("ticket") || "";
+  let claims;
+  try {
+    claims = verifyStockStreamTicket(ticket);
+  } catch {
+    return new Response("quote stream signing is not configured", { status: 503 });
+  }
+  if (!claims) {
+    return new Response("valid, unexpired stream ticket required", { status: 401 });
   }
 
   // The database RPC atomically enforces one-time ticket use and a durable,
