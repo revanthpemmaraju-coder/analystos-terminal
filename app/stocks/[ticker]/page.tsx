@@ -3,7 +3,8 @@
 
 import React, { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
-import { supabase, fetchWithAuth } from "@/lib/supabase";
+import { supabase } from "@/lib/supabase";
+import { startAuthenticatedStockStream } from "@/lib/stock-stream-client";
 import Navbar from "@/components/navbar";
 import TickerBar from "@/components/ticker-bar";
 import LiveStockChart from "@/components/live-stock-chart";
@@ -96,52 +97,29 @@ export default function StockDetailPage() {
     fetchStockDetails();
   }, [ticker]);
 
-  // Obtain a short-lived, one-use ticket using the authenticated Supabase
-  // session before opening EventSource (which cannot send bearer headers).
+  // Authenticated SSE tickets renew before the server's four-minute lease expires.
   useEffect(() => {
     if (typeof window === "undefined" || !ticker) return;
-    const controller = new AbortController();
-    let es: EventSource | null = null;
-
-    void (async () => {
-      try {
-        const ticketResponse = await fetchWithAuth("/api/stocks/stream-ticket", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ symbols: ticker, intervalMs: 10_000 }),
-          signal: controller.signal,
-        });
-        if (!ticketResponse.ok) throw new Error("Authenticated quote stream unavailable");
-        const { ticket } = await ticketResponse.json();
-        if (controller.signal.aborted || typeof ticket !== "string") return;
-
-        es = new EventSource(`/api/stocks/stream?ticket=${encodeURIComponent(ticket)}`);
-        const onQuotes = (ev: MessageEvent) => {
-          try {
-            const payload = JSON.parse(ev.data);
-            if (!Array.isArray(payload)) return;
-            const row = payload.find(
-              (x) =>
-                x?.ok &&
-                String(x.quote?.displaySymbol || "")
-                  .toUpperCase()
-                  .replace(/\.(NS|BO|NSE|BSE)$/i, "") === ticker.toUpperCase()
-            );
-            if (row?.quote) setLiveQuote(row.quote);
-          } catch {
-            /* ignore */
-          }
-        };
-        es.addEventListener("quotes", onQuotes as any);
-      } catch {
-        // Static quote remains visible when the authenticated stream is unavailable.
-      }
-    })();
-
-    return () => {
-      controller.abort();
-      es?.close();
-    };
+    return startAuthenticatedStockStream({
+      symbols: ticker,
+      intervalMs: 10_000,
+      onQuotes: (ev) => {
+        try {
+          const payload = JSON.parse(ev.data);
+          if (!Array.isArray(payload)) return;
+          const row = payload.find(
+            (x) =>
+              x?.ok &&
+              String(x.quote?.displaySymbol || "")
+                .toUpperCase()
+                .replace(/\.(NS|BO|NSE|BSE)$/i, "") === ticker.toUpperCase()
+          );
+          if (row?.quote) setLiveQuote(row.quote);
+        } catch {
+          /* ignore */
+        }
+      },
+    });
   }, [ticker]);
 
   // Institutional flow snapshot
