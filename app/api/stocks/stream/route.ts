@@ -70,6 +70,12 @@ export async function GET(req: NextRequest) {
         if (intervalId) clearInterval(intervalId);
         if (timeoutId) clearTimeout(timeoutId);
         req.signal.removeEventListener("abort", close);
+        void admin.rpc("release_stock_stream_ticket", {
+          p_user_id: claims.sub,
+          p_nonce: claims.nonce,
+        }).then(({ error }) => {
+          if (error) console.error("Stock stream lease release failed:", error.message);
+        });
         try {
           controller.close();
         } catch {
