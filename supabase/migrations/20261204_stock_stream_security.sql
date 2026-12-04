@@ -8,6 +8,10 @@ create table if not exists public.stock_stream_ticket_claims (
   released_at timestamptz
 );
 
+create index if not exists stock_stream_ticket_claims_user_active_idx
+  on public.stock_stream_ticket_claims (user_id, expires_at)
+  where released_at is null;
+
 create table if not exists public.stock_stream_rate_limits (
   user_id uuid primary key references auth.users(id) on delete cascade,
   window_started_at timestamptz not null,
