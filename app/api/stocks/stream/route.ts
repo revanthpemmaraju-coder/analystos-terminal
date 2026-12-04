@@ -1,55 +1,60 @@
-import { NextRequest } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
+import { createClient } from "@supabase/supabase-js";
 import { fetchQuoteRealtime } from "@/lib/market-data";
+import { verifyStockStreamTicket } from "@/lib/stock-stream-ticket";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
 
-// This endpoint is intentionally public because native EventSource cannot attach
-// Supabase bearer headers. Keep provider usage bounded until ticket-based auth
-// or a shared rate-limit store is introduced.
-const MAX_SYMBOLS = 10;
-const MIN_INTERVAL_MS = 10_000;
-const MAX_INTERVAL_MS = 30_000;
 const MAX_STREAM_MS = 4 * 60_000;
 const MAX_TICKS = 24;
 
-function parseSymbols(param: string | null): string[] {
-  if (!param) return [];
-  return Array.from(
-    new Set(
-      param
-        .split(",")
-        .map((symbol) => symbol.trim().toUpperCase())
-        .filter((symbol) => /^[A-Z0-9.^_-]{1,24}$/.test(symbol)),
-    ),
-  ).slice(0, MAX_SYMBOLS);
+function isSameOrigin(req: NextRequest): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return true;
+  try {
+    return new URL(origin).host === new URL(req.url).host;
+  } catch {
+    return false;
+  }
 }
 
 export async function GET(req: NextRequest) {
-  const { searchParams } = new URL(req.url);
-  const symbols = parseSymbols(searchParams.get("symbols"));
-  const intervalMsRaw = Number(searchParams.get("intervalMs") || MIN_INTERVAL_MS);
-  const intervalMs = Number.isFinite(intervalMsRaw)
-    ? Math.min(Math.max(intervalMsRaw, MIN_INTERVAL_MS), MAX_INTERVAL_MS)
-    : MIN_INTERVAL_MS;
-
-  if (symbols.length === 0) {
-    return new Response("valid symbols required", { status: 400 });
+  if (!isSameOrigin(req)) {
+    return new Response("forbidden origin", { status: 403 });
   }
 
-  // Reject cross-origin browser requests. Same-origin EventSource requests
-  // remain compatible; non-browser clients without an Origin are still bounded.
-  const origin = req.headers.get("origin");
-  if (origin) {
-    try {
-      if (new URL(origin).host !== new URL(req.url).host) {
-        return new Response("forbidden origin", { status: 403 });
-      }
-    } catch {
-      return new Response("invalid origin", { status: 403 });
-    }
+  const ticket = new URL(req.url).searchParams.get("ticket") || "";
+  const claims = verifyStockStreamTicket(ticket);
+  if (!claims) {
+    return new Response("valid, unexpired stream ticket required", { status: 401 });
   }
 
+  const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!supabaseUrl || !serviceKey) {
+    return new Response("quote streaming is not configured", { status: 503 });
+  }
+
+  // The database RPC atomically enforces one-time ticket use and a durable,
+  // cross-instance limit of six stream starts per user per rolling minute.
+  const admin = createClient(supabaseUrl, serviceKey, {
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+  const { data: allowed, error: claimError } = await admin.rpc(
+    "consume_stock_stream_ticket",
+    { p_user_id: claims.sub, p_nonce: claims.nonce },
+  );
+  if (claimError) {
+    console.error("Stock stream ticket claim failed:", claimError.message);
+    return new Response("quote streaming security is not ready", { status: 503 });
+  }
+  if (allowed !== true) {
+    return new Response("stream ticket already used or rate limit exceeded", { status: 429 });
+  }
+
+  const symbols = claims.symbols;
+  const intervalMs = claims.intervalMs;
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -126,9 +131,10 @@ export async function GET(req: NextRequest) {
   return new Response(stream, {
     headers: {
       "Content-Type": "text/event-stream; charset=utf-8",
-      "Cache-Control": "no-cache, no-transform",
+      "Cache-Control": "no-store, no-cache, no-transform, private",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
+      "Referrer-Policy": "no-referrer",
     },
   });
 }
