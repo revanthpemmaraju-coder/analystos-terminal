@@ -49,6 +49,8 @@ export function startAuthenticatedStockStream(options: AuthenticatedStockStreamO
       if (!response.ok) throw new Error("Authenticated quote stream unavailable");
       const result = await response.json();
       if (stopped || typeof result.ticket !== "string") return;
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = undefined;
 
       const next = new EventSource(
         `/api/stocks/stream?ticket=${encodeURIComponent(result.ticket)}`,
